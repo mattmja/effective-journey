@@ -1,6 +1,6 @@
 import type { Place } from '../types'
 
-export const DAY_COLORS = ['#0f766e', '#2563eb', '#9333ea', '#db2777', '#ea580c', '#ca8a04', '#16a34a', '#0891b2', '#4f46e5', '#be123c']
+export const DAY_COLORS = ['#0b7a6f', '#1d4ed8', '#7e22ce', '#be185d', '#c2410c', '#a16207', '#15803d', '#0e7490', '#4338ca', '#be123c'] // all >= 4.5:1 against white text
 export const IDEAS = 'ideas'
 export type Layout = Record<string, string[]>
 

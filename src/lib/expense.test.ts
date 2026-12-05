@@ -63,6 +63,18 @@ describe('balances and settle up', () => {
   })
 })
 
+describe('several payers', () => {
+  it('credits each payer what they put in', () => {
+    const e = base({
+      items: [{ id: 'i', name: 'Villa', amount: 90000, mode: 'equal', shares: { me: 1, ana: 1, bo: 1 } }],
+      payers: { me: 60000, ana: 30000 },
+    })
+    expect(balances([e], [], 'IDR')).toEqual({ me: 30000, ana: 0, bo: -30000 })
+    expect(validateExpense({ ...e, payers: { me: 10, ana: 10 } }, ['me', 'ana', 'bo'])).toMatch(/add up/)
+    expect(validateExpense(e, ['me', 'ana', 'bo'])).toBeNull()
+  })
+})
+
 describe('validation', () => {
   it('rejects exact amounts that do not add up', () => {
     const e = base({ items: [{ id: 'i', name: 'x', amount: 100, mode: 'exact', shares: { me: 30, ana: 60 } }] })

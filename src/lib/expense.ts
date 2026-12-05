@@ -61,6 +61,14 @@ export function expenseOwed(e: Expense): { owed: Record<string, number>; unassig
   return { owed, unassigned }
 }
 
+/** Who paid how much: several payers when `payers` is set, otherwise the single payer pays all. */
+export function paidBy(e: Expense): Record<string, number> {
+  if (e.payers && Object.values(e.payers).some((v) => v > 0)) {
+    return Object.fromEntries(Object.entries(e.payers).filter(([, v]) => v > 0))
+  }
+  return { [e.payerId]: expenseTotal(e) }
+}
+
 /** Net balance per traveler in one currency: positive = is owed money, negative = owes. */
 export function balances(expenses: Expense[], payments: Payment[], currency: string): Record<string, number> {
   const net: Record<string, number> = {}
@@ -68,7 +76,11 @@ export function balances(expenses: Expense[], payments: Payment[], currency: str
   for (const e of expenses) {
     if (e.currency !== currency) continue
     const { owed, unassigned } = expenseOwed(e)
-    add(e.payerId, expenseTotal(e) - unassigned) // unassigned money is not anybody's debt
+    const paid = paidBy(e)
+    // unassigned money is not anybody's debt: take it off the payers pro rata
+    const payerIds = Object.keys(paid)
+    const credit = unassigned && payerIds.length ? allocate(-unassigned, payerIds.map((id) => paid[id] || 1)) : payerIds.map(() => 0)
+    payerIds.forEach((id, i) => add(id, paid[id] + credit[i]))
     for (const [id, v] of Object.entries(owed)) add(id, -v)
   }
   for (const p of payments) {
@@ -121,6 +133,11 @@ export function validateExpense(e: Expense, travelerIds: string[]): string | nul
     if (it.mode === 'exact' && ids.reduce((a, id) => a + it.shares[id], 0) !== it.amount) return `${label}: exact amounts must add up to the item amount`
   }
   for (const a of e.adjustments) if (!Number.isSafeInteger(a.amount)) return 'Invalid tax / extra amount'
+  if (e.payers) {
+    const paid = Object.entries(e.payers).filter(([, v]) => v > 0)
+    if (paid.some(([id, v]) => !known.has(id) || !Number.isSafeInteger(v))) return 'Unknown payer'
+    if (paid.length && paid.reduce((a, [, v]) => a + v, 0) !== expenseTotal(e)) return 'Amounts paid must add up to the total'
+  }
   if (e.rate !== null && !(e.rate > 0)) return 'Exchange rate must be positive'
   return null
 }

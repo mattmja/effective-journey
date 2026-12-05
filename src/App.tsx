@@ -1,10 +1,28 @@
-import { useEffect, useState } from 'react'
+import { Component, useEffect, useState, type ReactNode } from 'react'
 import Home from './components/Home'
 import TripPage from './components/TripPage'
+import { ToastProvider } from './components/ui'
 
 export function navigate(path: string) {
   history.pushState(null, '', path)
   window.dispatchEvent(new PopStateEvent('popstate'))
+}
+
+class Boundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state = { error: null as Error | null }
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+  render() {
+    if (!this.state.error) return this.props.children
+    return (
+      <div className="mx-auto max-w-md p-6 text-center" role="alert">
+        <h1 className="text-xl font-semibold">Something went wrong</h1>
+        <p className="footnote mt-2">{this.state.error.message}</p>
+        <button className="btn mt-4" onClick={() => location.reload()}>Reload</button>
+      </div>
+    )
+  }
 }
 
 export default function App() {
@@ -15,5 +33,9 @@ export default function App() {
     return () => window.removeEventListener('popstate', on)
   }, [])
   const m = path.match(/^\/t\/([a-z0-9]+)/)
-  return m ? <TripPage key={m[1]} token={m[1]} /> : <Home />
+  return (
+    <Boundary>
+      <ToastProvider>{m ? <TripPage key={m[1]} token={m[1]} /> : <Home />}</ToastProvider>
+    </Boundary>
+  )
 }

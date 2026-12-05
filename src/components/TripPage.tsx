@@ -1,85 +1,127 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  DndContext, DragOverlay, PointerSensor, closestCorners, useDroppable, useSensor, useSensors,
-  type DragEndEvent, type DragOverEvent, type DragStartEvent,
-} from '@dnd-kit/core'
-import { SortableContext, arrayMove, verticalListSortingStrategy } from '@dnd-kit/sortable'
-import { api, savedTrips } from '../api'
+import { HttpError, api, flushQueue, pendingCount, savedTrips, tripCache } from '../api'
 import { navigate } from '../App'
-import type { Expense, Payment, Place, SearchResult, Traveler, TripMeta } from '../types'
-import { IDEAS, buildLayout, containerKey, dayColor, dayLabel, keyToDay, type Layout } from '../lib/days'
-import { haversineKm } from '../lib/geo'
-import AddPlace from './AddPlace'
+import type { ChecklistItem, Expense, Payment, Place, Reservation, SearchResult, Traveler, TripMeta, TripPayload } from '../types'
+import BookingsPane from './BookingsPane'
+import ItineraryPane from './ItineraryPane'
 import MapView from './MapView'
 import MoneyPane from './MoneyPane'
-import PlaceCard from './PlaceCard'
+import TripMenu from './TripMenu'
+import { Icon, Segmented, useToast } from './ui'
 
-const POLL_MS = 5000
+type Tab = 'plan' | 'map' | 'money' | 'info'
+const TABS: { id: Tab; label: string; icon: () => React.ReactElement }[] = [
+  { id: 'plan', label: 'Itinerary', icon: Icon.list },
+  { id: 'map', label: 'Map', icon: Icon.map },
+  { id: 'money', label: 'Expenses', icon: Icon.money },
+  { id: 'info', label: 'Bookings', icon: Icon.ticket },
+]
 
-function Column({ id, title, subtitle, children }: { id: string; title: string; subtitle?: string; children: React.ReactNode }) {
-  const { setNodeRef, isOver } = useDroppable({ id })
-  return (
-    <section className="mb-4">
-      <h3 className="mb-1 flex items-baseline gap-2 px-1 text-sm font-semibold text-slate-700">
-        {title}
-        {subtitle && <span className="text-xs font-normal text-slate-500">{subtitle}</span>}
-      </h3>
-      <div ref={setNodeRef} className={`min-h-12 space-y-2 rounded-lg p-1 ${isOver ? 'bg-teal-50' : ''}`}>
-        {children}
-      </div>
-    </section>
-  )
-}
+// Free Workers plan = 100k requests/day, so polling slows down when nobody is touching the app.
+const POLL_ACTIVE_MS = 8000
+const POLL_IDLE_MS = 30000
 
 export default function TripPage({ token }: { token: string }) {
+  const toast = useToast()
   const [trip, setTrip] = useState<TripMeta | null>(null)
   const [places, setPlaces] = useState<Place[]>([])
   const [travelers, setTravelers] = useState<Traveler[]>([])
   const [expenses, setExpenses] = useState<Expense[]>([])
   const [payments, setPayments] = useState<Payment[]>([])
+  const [reservations, setReservations] = useState<Reservation[]>([])
+  const [checklist, setChecklist] = useState<ChecklistItem[]>([])
   const [error, setError] = useState('')
-  const [tab, setTab] = useState<'plan' | 'map' | 'money'>('plan')
+  const [offline, setOffline] = useState(false)
+  const [pending, setPending] = useState(pendingCount())
+  const [tab, setTab] = useState<Tab>('plan')
   const [mapDay, setMapDay] = useState<number | 'all'>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [drag, setDrag] = useState<{ id: string; layout: Layout } | null>(null)
-  const [shareOpen, setShareOpen] = useState(false)
-  const [viewToken, setViewToken] = useState<string | null>(null)
-  const inflight = useRef(0) // pending local mutations; polling pauses while > 0
+  const [menuOpen, setMenuOpen] = useState(false)
+  const inflight = useRef(0)
   const rev = useRef(0)
+  const dragging = useRef(false)
+  const lastActive = useRef(Date.now())
+  const loaded = useRef(false)
 
-  const apply = useCallback((t: TripMeta, p: Place[], tr: Traveler[], ex: Expense[], pa: Payment[]) => {
-    rev.current = t.rev
-    setTrip(t)
-    setPlaces(p)
-    setTravelers(tr)
-    setExpenses(ex)
-    setPayments(pa)
-    savedTrips.upsert({ token, title: t.title, canEdit: t.canEdit })
-    document.title = `${t.title} · Pergiyuk`
+  const apply = useCallback((p: TripPayload, fromCache = false) => {
+    loaded.current = true
+    rev.current = fromCache ? 0 : p.trip.rev
+    setTrip(p.trip)
+    setPlaces(p.places)
+    setTravelers(p.travelers ?? [])
+    setExpenses(p.expenses ?? [])
+    setPayments(p.payments ?? [])
+    setReservations(p.reservations ?? [])
+    setChecklist(p.checklist ?? [])
+    savedTrips.upsert({ token, title: p.trip.title, canEdit: p.trip.canEdit })
+    document.title = `${p.trip.title} · Pergiyuk`
+    if (!fromCache) tripCache.save(token, p)
   }, [token])
 
   const load = useCallback(async (force = false) => {
+    if (pendingCount() > 0) {
+      // our own unsent edits would be overwritten by the server copy; just make sure something is on screen
+      const cached = !loaded.current && tripCache.load(token)
+      if (cached) apply(cached, true)
+      return
+    }
     try {
       const r = await api.getTrip(token, force ? undefined : rev.current)
-      if ('unchanged' in r) return
-      apply(r.trip, r.places, r.travelers, r.expenses, r.payments)
+      setOffline(false)
       setError('')
+      if ('unchanged' in r) return
+      apply(r)
     } catch (e) {
-      setError((e as Error).message)
+      if (e instanceof HttpError) {
+        setError(e.message) // e.g. 404: wrong link
+      } else {
+        setOffline(true)
+        const cached = !loaded.current && tripCache.load(token)
+        if (cached) apply(cached, true)
+      }
     }
   }, [token, apply])
 
+  // Adaptive polling + refresh when the app regains focus or connectivity
   useEffect(() => {
-    load(true)
-    const t = setInterval(() => {
-      if (document.visibilityState === 'visible' && inflight.current === 0 && !dragRef.current) load()
-    }, POLL_MS)
-    return () => clearInterval(t)
-  }, [load])
+    let timer = 0
+    const tick = async () => {
+      const idle = Date.now() - lastActive.current > 60_000
+      if (document.visibilityState === 'visible' && inflight.current === 0 && !dragging.current) {
+        if (pendingCount() > 0) await sync()
+        else await load()
+      }
+      timer = window.setTimeout(tick, idle ? POLL_IDLE_MS : POLL_ACTIVE_MS)
+    }
+    const sync = async () => {
+      const r = await flushQueue()
+      setPending(pendingCount())
+      if (r.applied) toast(`${r.applied} offline change${r.applied === 1 ? '' : 's'} synced`)
+      if (r.rejected) toast(`${r.rejected} change${r.rejected === 1 ? ' was' : 's were'} rejected by the server`)
+      await load(true)
+    }
+    const bump = () => (lastActive.current = Date.now())
+    const wake = () => { bump(); if (document.visibilityState === 'visible') sync() }
+    if (pendingCount() > 0) sync()
+    else load(true)
+    timer = window.setTimeout(tick, POLL_ACTIVE_MS)
+    window.addEventListener('pointerdown', bump)
+    window.addEventListener('keydown', bump)
+    window.addEventListener('online', wake)
+    document.addEventListener('visibilitychange', wake)
+    const onQ = () => setPending(pendingCount())
+    window.addEventListener('queue-changed', onQ)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener('pointerdown', bump)
+      window.removeEventListener('keydown', bump)
+      window.removeEventListener('online', wake)
+      document.removeEventListener('visibilitychange', wake)
+      window.removeEventListener('queue-changed', onQ)
+    }
+  }, [load]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const dragRef = useRef(false)
-  dragRef.current = drag !== null
-
+  /** Apply a change locally right away, send it, then reconcile with the server. */
   async function mutate(optimistic: () => void, request: () => Promise<unknown>) {
     optimistic()
     inflight.current++
@@ -87,219 +129,91 @@ export default function TripPage({ token }: { token: string }) {
       await request()
     } catch (e) {
       setError((e as Error).message)
+      toast((e as Error).message)
     } finally {
       inflight.current--
-      await load(true) // reconcile with the server (also picks up others' edits)
+      setPending(pendingCount())
+      await load(true)
     }
   }
-
   const act = (request: () => Promise<unknown>) => mutate(() => {}, request)
+
   const canEdit = trip?.canEdit ?? false
-  const derived = useMemo(() => (trip ? buildLayout(places, trip.days) : {}), [places, trip])
-  const layout = drag?.layout ?? derived
+  const isOffline = offline || (pending > 0 && !navigator.onLine)
   const byId = useMemo(() => new Map(places.map((p) => [p.id, p])), [places])
 
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }))
-
-  const findContainer = (l: Layout, id: string) => (id in l ? id : Object.keys(l).find((k) => l[k].includes(id)))
-
-  function onDragStart(e: DragStartEvent) {
-    setDrag({ id: String(e.active.id), layout: structuredClone(derived) })
-  }
-
-  function onDragOver(e: DragOverEvent) {
-    if (!drag || !e.over) return
-    const active = String(e.active.id)
-    const over = String(e.over.id)
-    const from = findContainer(drag.layout, active)
-    const to = findContainer(drag.layout, over)
-    if (!from || !to || from === to) return
-    const next = structuredClone(drag.layout)
-    next[from] = next[from].filter((x) => x !== active)
-    const idx = over in next ? next[to].length : next[to].indexOf(over)
-    next[to].splice(idx < 0 ? next[to].length : idx, 0, active)
-    setDrag({ ...drag, layout: next })
-  }
-
-  function onDragEnd(e: DragEndEvent) {
-    if (!drag) return
-    const active = String(e.active.id)
-    let final = drag.layout
-    const c = findContainer(final, active)
-    if (e.over && c) {
-      const over = String(e.over.id)
-      const oldIdx = final[c].indexOf(active)
-      const newIdx = over in final ? oldIdx : final[c].indexOf(over)
-      if (newIdx >= 0 && newIdx !== oldIdx) final = { ...final, [c]: arrayMove(final[c], oldIdx, newIdx) }
-    }
-    setDrag(null)
-    const moves: { id: string; day: number | null; position: number }[] = []
-    for (const [key, ids] of Object.entries(final)) {
-      ids.forEach((id, position) => {
-        const p = byId.get(id)
-        const day = keyToDay(key)
-        if (p && (p.day !== day || p.position !== position)) moves.push({ id, day, position })
-      })
-    }
-    if (!moves.length) return
+  const addPlace = (r: SearchResult, day: number | null) =>
     mutate(
-      () => setPlaces((ps) => ps.map((p) => { const m = moves.find((x) => x.id === p.id); return m ? { ...p, day: m.day, position: m.position } : p })),
-      () => api.reorder(token, moves),
+      () => setPlaces((ps) => [...ps, { id: `tmp-${Date.now()}`, day, position: 999, name: r.name, address: r.address, lat: r.lat, lng: r.lng, time: null, notes: '', duration: 60, hours: null, osm: r.osm ?? null }]),
+      () => api.addPlace(token, { name: r.name, address: r.address, lat: r.lat, lng: r.lng, day, osm: r.osm ?? undefined }),
     )
-  }
-
-  function addPlace(r: SearchResult, day: number | null) {
-    mutate(
-      () => {},
-      () => api.addPlace(token, { name: r.name, address: r.address, lat: r.lat, lng: r.lng, day }),
-    )
-  }
-
-  function patchPlace(id: string, patch: Partial<Pick<Place, 'name' | 'notes' | 'time'>>) {
+  const patchPlace = (id: string, patch: Partial<Pick<Place, 'name' | 'notes' | 'time' | 'duration' | 'hours'>>) =>
     mutate(() => setPlaces((ps) => ps.map((p) => (p.id === id ? { ...p, ...patch } : p))), () => api.updatePlace(token, id, patch))
-  }
-
-  function removePlace(id: string) {
-    mutate(() => setPlaces((ps) => ps.filter((p) => p.id !== id)), () => api.deletePlace(token, id))
-  }
-
-  function editTrip() {
-    if (!trip) return
-    const title = prompt('Trip name', trip.title)
-    if (title === null) return
-    const days = Number(prompt('Number of days', String(trip.days)))
-    const startDate = prompt('Start date (YYYY-MM-DD, empty for none)', trip.startDate ?? '')
-    if (days < trip.days && !confirm('Places on the removed days will move back to Ideas. Continue?')) return
-    mutate(() => {}, () => api.updateTrip(token, { title, days: days || trip.days, startDate: startDate || null }))
-  }
-
-  async function openShare() {
-    setShareOpen((o) => !o)
-    if (canEdit && !viewToken) {
-      // The view token is only needed for sharing; fetch it once via a dedicated endpoint-free trick:
-      // the server returns it only to edit-link holders.
-      try {
-        const r = (await fetch(`/api/trips/${token}/share`).then((x) => x.json())) as { viewToken: string }
-        setViewToken(r.viewToken)
-      } catch { /* ignore */ }
-    }
-  }
-
-  const copy = (path: string) => navigator.clipboard?.writeText(location.origin + path).then(() => alert('Link copied'))
-
-  // Distance hint between consecutive stops in a day
-  const legKm = (a?: Place, b?: Place) => (a && b ? haversineKm(a, b) : null)
+  const removePlace = (id: string) => mutate(() => setPlaces((ps) => ps.filter((p) => p.id !== id)), () => api.deletePlace(token, id))
+  const movePlaces = (moves: { id: string; day: number | null; position: number }[]) =>
+    mutate(() => setPlaces((ps) => ps.map((p) => { const m = moves.find((x) => x.id === p.id); return m ? { ...p, day: m.day, position: m.position } : p })), () => api.reorder(token, moves))
 
   if (error && !trip) {
     return (
-      <div className="mx-auto max-w-md p-6 text-center">
-        <p className="text-red-600">{error}</p>
-        <button className="mt-3 text-teal-700 underline" onClick={() => navigate('/')}>Back home</button>
+      <div className="mx-auto max-w-md p-6 text-center" role="alert">
+        <p className="text-danger">{error}</p>
+        <button className="btn mt-4" onClick={() => navigate('/')}>Back home</button>
       </div>
     )
   }
-  if (!trip) return <div className="p-6 text-slate-500">Loading…</div>
-
-  const dayKeys = Array.from({ length: trip.days }, (_, i) => `day-${i + 1}`)
-  const near = places.length ? { lat: places[0].lat, lng: places[0].lng } : undefined
-  const mapPlaces = places
+  if (!trip) {
+    return <div className="p-6 text-secondary" role="status">{offline ? 'You are offline and this trip is not saved on this device yet.' : 'Loading…'}</div>
+  }
 
   const plan = (
-    <div className="p-3">
-      {canEdit && <AddPlace days={trip.days} defaultDay={mapDay === 'all' ? null : mapDay} near={near} onAdd={addPlace} />}
-      {!canEdit && <p className="mb-3 rounded bg-amber-50 p-2 text-sm text-amber-800">View-only link: you can look but not change anything.</p>}
-      <div className="mt-4">
-        <DndContext sensors={sensors} collisionDetection={closestCorners} onDragStart={onDragStart} onDragOver={onDragOver} onDragEnd={onDragEnd} onDragCancel={() => setDrag(null)}>
-          {[...dayKeys, IDEAS].map((key) => {
-            const ids = layout[key] ?? []
-            const day = keyToDay(key)
-            return (
-              <Column key={key} id={key} title={day === null ? 'Ideas (not scheduled yet)' : dayLabel(day, trip.startDate)} subtitle={`${ids.length} place${ids.length === 1 ? '' : 's'}`}>
-                <SortableContext items={ids} strategy={verticalListSortingStrategy}>
-                  {ids.map((id, i) => {
-                    const p = byId.get(id)
-                    if (!p) return null
-                    const prev = byId.get(ids[i - 1])
-                    const km = day !== null ? legKm(prev, p) : null
-                    return (
-                      <div key={id}>
-                        {km !== null && <div className="py-0.5 pl-9 text-xs text-slate-400">↓ ~{km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(1)} km`} straight line</div>}
-                        <PlaceCard
-                          place={p}
-                          index={day === null ? null : i + 1}
-                          color={dayColor(day)}
-                          canEdit={canEdit}
-                          selected={selectedId === id}
-                          onSelect={() => { setSelectedId(id); if (window.innerWidth < 1024) { /* stay on plan tab */ } }}
-                          onChange={(patch) => patchPlace(id, patch)}
-                          onDelete={() => removePlace(id)}
-                        />
-                      </div>
-                    )
-                  })}
-                  {ids.length === 0 && <p className="px-2 py-3 text-center text-xs text-slate-400">{canEdit ? 'Drop places here' : 'Nothing here yet'}</p>}
-                </SortableContext>
-              </Column>
-            )
-          })}
-          <DragOverlay>{drag && byId.get(drag.id) ? <div className="rounded-lg bg-white p-2 font-medium shadow-lg">{byId.get(drag.id)!.name}</div> : null}</DragOverlay>
-        </DndContext>
-      </div>
-    </div>
+    <ItineraryPane
+      token={token} trip={trip} places={places} byId={byId} canEdit={canEdit} selectedId={selectedId} onSelect={setSelectedId}
+      mapDay={mapDay} offline={isOffline}
+      onAdd={addPlace} onPatch={patchPlace} onRemove={removePlace} onMove={movePlaces}
+      setDragging={(d) => (dragging.current = d)}
+    />
   )
-
-  const moneyPane = <MoneyPane token={token} trip={trip} travelers={travelers} expenses={expenses} payments={payments} act={act} />
-
-  const mapPane = (
-    <div className="flex h-full flex-col">
-      <div className="flex gap-1 overflow-x-auto bg-white p-2 shadow-sm">
-        {(['all', ...Array.from({ length: trip.days }, (_, i) => i + 1)] as (number | 'all')[]).map((d) => (
-          <button
-            key={d}
-            onClick={() => setMapDay(d)}
-            className={`shrink-0 rounded-full px-3 py-1 text-sm ${mapDay === d ? 'text-white' : 'bg-slate-100 text-slate-700'}`}
-            style={mapDay === d ? { background: d === 'all' ? '#0f766e' : dayColor(d) } : undefined}
-          >
-            {d === 'all' ? 'All' : `Day ${d}`}
-          </button>
-        ))}
-      </div>
-      <div className="min-h-0 flex-1">
-        <MapView places={mapPlaces} visibleDay={mapDay} selectedId={selectedId} onSelect={setSelectedId} active={tab === 'map' || window.innerWidth >= 1024} />
-      </div>
-    </div>
-  )
+  const money = <MoneyPane token={token} trip={trip} travelers={travelers} expenses={expenses} payments={payments} act={act} />
+  const info = <BookingsPane token={token} trip={trip} reservations={reservations} checklist={checklist} setReservations={setReservations} setChecklist={setChecklist} act={act} />
+  const left = tab === 'money' ? money : tab === 'info' ? info : plan
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex items-center gap-2 bg-teal-700 px-3 py-2 text-white">
-        <button onClick={() => navigate('/')} aria-label="Home" className="text-lg">⌂</button>
-        <h1 className="min-w-0 flex-1 truncate font-semibold">{trip.title}</h1>
-        {canEdit && <button onClick={editTrip} className="rounded bg-white/15 px-2 py-1 text-sm">Edit</button>}
-        <button onClick={openShare} className="rounded bg-white/15 px-2 py-1 text-sm">Share</button>
+      <header className="navbar flex items-center gap-1 px-2">
+        <button className="btn-plain" onClick={() => navigate('/')} aria-label="All trips"><Icon.chevronLeft /></button>
+        <h1 className="min-w-0 flex-1 truncate text-center text-[1.0625rem] font-semibold">{trip.title}</h1>
+        <button className="btn-plain" onClick={() => setMenuOpen(true)} aria-label="Trip menu, share and settings"><Icon.more /></button>
       </header>
-      {shareOpen && (
-        <div className="space-y-2 bg-teal-50 p-3 text-sm">
-          {canEdit && <button className="block w-full rounded bg-white p-2 text-left shadow-sm" onClick={() => copy(`/t/${token}`)}>📝 Copy <b>edit</b> link (anyone with it can change the trip)</button>}
-          {viewToken && <button className="block w-full rounded bg-white p-2 text-left shadow-sm" onClick={() => copy(`/t/${viewToken}`)}>👁 Copy <b>view-only</b> link</button>}
-          {!canEdit && <p>You have a view-only link.</p>}
-          <p className="text-xs text-slate-500">Keep the edit link private: it is the only key to this trip. Save it somewhere safe.</p>
+
+      {(isOffline || pending > 0) && (
+        <div role="status" className="bg-warn-bg px-4 py-2 text-sm text-warn">
+          {isOffline ? 'Offline: showing the copy saved on this device.' : 'Syncing…'}
+          {pending > 0 && ` ${pending} change${pending === 1 ? '' : 's'} will sync when you're back online.`}
         </div>
       )}
-      {error && <div className="bg-red-50 px-3 py-1 text-sm text-red-700">{error}</div>}
+      {error && trip && <div role="alert" className="bg-warn-bg px-4 py-2 text-sm text-danger">{error}</div>}
 
-      {/* Mobile: tabs. Desktop: split view */}
-      <div className="flex border-b bg-white">
-        {(['plan', 'map', 'money'] as const).map((t) => (
-          <button key={t} onClick={() => setTab(t)} className={`flex-1 p-2 text-sm font-medium ${t === 'map' ? 'lg:hidden ' : ''}${tab === t || (t === 'plan' && tab === 'map' && false) ? 'border-b-2 border-teal-600 text-teal-700' : 'text-slate-500'}`}>
-            {t === 'plan' ? 'Itinerary' : t === 'map' ? 'Map' : 'Money'}
+      <div className="hidden border-b border-separator bg-surface px-3 py-2 lg:block">
+        <Segmented<Tab> label="Section" value={tab === 'map' ? 'plan' : tab} onChange={setTab} options={[{ value: 'plan', label: 'Itinerary' }, { value: 'money', label: 'Expenses' }, { value: 'info', label: 'Bookings' }]} />
+      </div>
+
+      <div className="min-h-0 flex-1 lg:flex">
+        <main id="main" className={`h-full overflow-y-auto overscroll-contain lg:block lg:w-[30rem] lg:shrink-0 lg:border-r lg:border-separator ${tab === 'map' ? 'hidden' : ''}`}>{left}</main>
+        <div className={`h-full lg:block lg:flex-1 ${tab === 'map' ? '' : 'hidden'}`}>
+          <MapView places={places} visibleDay={mapDay} setVisibleDay={setMapDay} days={trip.days} selectedId={selectedId} onSelect={setSelectedId} active={tab === 'map'} />
+        </div>
+      </div>
+
+      <nav className="tabbar lg:hidden" role="tablist" aria-label="Sections">
+        {TABS.map((t) => (
+          <button key={t.id} role="tab" aria-selected={tab === t.id} onClick={() => setTab(t.id)}>
+            <t.icon />
+            {t.label}
           </button>
         ))}
-      </div>
-      <div className="min-h-0 flex-1 lg:flex">
-        <div className={`h-full overflow-y-auto lg:block lg:w-[28rem] lg:shrink-0 lg:border-r ${tab === 'map' ? 'hidden' : ''}`}>{tab === 'money' ? moneyPane : plan}</div>
-        <div className={`h-full lg:block lg:flex-1 ${tab === 'map' ? '' : 'hidden'}`}>{mapPane}</div>
-      </div>
+      </nav>
+
+      {menuOpen && <TripMenu token={token} trip={trip} places={places} travelers={travelers} expenses={expenses} payments={payments} reservations={reservations} checklist={checklist} act={act} onClose={() => setMenuOpen(false)} />}
     </div>
   )
 }

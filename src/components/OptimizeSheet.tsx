@@ -1,0 +1,190 @@
+import { useMemo, useState } from 'react'
+import type { Place, TripMeta } from '../types'
+import { dayLabel } from '../lib/days'
+import { fromMinutes, parseHours, toMinutes, weekdayIndex } from '../lib/hours'
+import { clusterPlaces, optimizeOrder, timeline, type Stop, type Visit } from '../lib/optimize'
+import { formatDuration, getMatrix, type Matrix, type Profile } from '../lib/route'
+import { Segmented, Sheet, Spinner } from './ui'
+
+type Mode = 'day' | 'plan'
+interface Move { id: string; day: number | null; position: number }
+
+const toStop = (p: Place): Stop => ({ id: p.id, lat: p.lat, lng: p.lng, time: p.time, duration: p.duration, hours: parseHours(p.hours) })
+const issueText = (i: Visit['issue']) => (i === 'closed' ? 'closed by then' : i === 'closes-early' ? 'may close early' : i === 'late' ? 'misses fixed time' : '')
+
+interface Result {
+  title: string
+  moves: Move[]
+  groups: { day: number; names: { name: string; arrive?: number; issue?: Visit['issue'] }[]; travelMin: number }[]
+  note: string
+}
+
+export default function OptimizeSheet({ trip, places, profile, onApply, onClose }: { trip: TripMeta; places: Place[]; profile: Profile; onApply: (m: Move[]) => void; onClose: () => void }) {
+  const [mode, setMode] = useState<Mode>('day')
+  const days = Array.from({ length: trip.days }, (_, i) => i + 1)
+  const byDay = useMemo(() => {
+    const m = new Map<number | null, Place[]>()
+    for (const p of [...places].sort((a, b) => a.position - b.position)) m.set(p.day, [...(m.get(p.day) ?? []), p])
+    return m
+  }, [places])
+  const ideas = byDay.get(null) ?? []
+  const firstBusy = days.find((d) => (byDay.get(d)?.length ?? 0) > 1) ?? 1
+
+  const [day, setDay] = useState(firstBusy)
+  const [start, setStart] = useState('09:00')
+  const [fixedStart, setFixedStart] = useState(true)
+  const emptyDays = days.filter((d) => !(byDay.get(d)?.length))
+  const [targets, setTargets] = useState<number[]>(emptyDays.length ? emptyDays : days)
+  const [cap, setCap] = useState(5)
+  const [tidy, setTidy] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [result, setResult] = useState<Result | null>(null)
+  const [err, setErr] = useState('')
+  const weekdayOf = (d: number) => (trip.startDate ? (weekdayIndex(trip.startDate) + d - 1) % 7 : null)
+
+  async function orderGroup(group: Place[], d: number, keepFirst: boolean, M?: Matrix) {
+    const stops = group.map(toStop)
+    const m = M ?? (await getMatrix(group, profile))
+    const order = optimizeOrder(stops, m.durations, { fixedStart: keepFirst, startMin: toMinutes(start), weekday: weekdayOf(d) })
+    const tl = timeline(order, stops, m.durations, toMinutes(start), weekdayOf(d))
+    const current = timeline(group.map((_, i) => i), stops, m.durations, toMinutes(start), weekdayOf(d))
+    const sum = (t: Visit[], f: (v: Visit) => number) => t.reduce((a, v) => a + f(v), 0)
+    return {
+      order, tl, stops, m,
+      travelBefore: sum(current, (v) => v.travel), travelAfter: sum(tl, (v) => v.travel),
+      issuesBefore: current.filter((v) => v.issue).length, issuesAfter: tl.filter((v) => v.issue).length,
+    }
+  }
+
+  async function runDay() {
+    setBusy(true); setErr(''); setResult(null)
+    try {
+      const group = byDay.get(day) ?? []
+      if (group.length < 2) throw new Error('Pick a day with at least two places.')
+      if (group.length > 25) throw new Error('Too many places in one day (max 25).')
+      const r = await orderGroup(group, day, fixedStart)
+      const travel = r.tl.reduce((a, v) => a + v.travel, 0)
+      setResult({
+        title: dayLabel(day, trip.startDate),
+        moves: r.order.map((gi, position) => ({ id: group[gi].id, day, position })),
+        groups: [{ day, travelMin: travel, names: r.tl.map((v) => ({ name: group[v.idx].name, arrive: v.arrive, issue: v.issue })) }],
+        note: [
+          r.travelAfter + 60 < r.travelBefore ? `Saves about ${formatDuration((r.travelBefore - r.travelAfter) * 60)} of travel.` : 'Travel time is already about as short as it gets.',
+          r.issuesBefore > r.issuesAfter ? `Fixes ${r.issuesBefore - r.issuesAfter} timing problem${r.issuesBefore - r.issuesAfter === 1 ? '' : 's'} (closed or too late).` : '',
+          r.issuesAfter ? `${r.issuesAfter} place${r.issuesAfter === 1 ? '' : 's'} still can't be reached in time: check the hours or move ${r.issuesAfter === 1 ? 'it' : 'them'} to another day.` : '',
+          r.m.estimated ? 'Distances are rough estimates (routing was unavailable).' : '',
+        ].filter(Boolean).join(' '),
+      })
+    } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
+  }
+
+  async function runPlan() {
+    setBusy(true); setErr(''); setResult(null)
+    try {
+      if (!ideas.length) throw new Error('There are no ideas to schedule. Add places to the Ideas list first.')
+      if (!targets.length) throw new Error('Choose at least one day.')
+      const ds = [...targets].sort((a, b) => a - b)
+      const groups = clusterPlaces(ideas, ds.length, cap)
+      const moves: Move[] = []
+      const out: Result['groups'] = []
+      for (let i = 0; i < groups.length; i++) {
+        const d = ds[i]
+        const existing = byDay.get(d) ?? []
+        const members = groups[i].map((g) => ideas.find((p) => p.id === g.id)!)
+        let ordered = members
+        let tlNames: Result['groups'][0]['names'] = members.map((p) => ({ name: p.name }))
+        let travel = 0
+        if (tidy && members.length > 1) {
+          const r = await orderGroup(members, d, false)
+          ordered = r.order.map((gi) => members[gi])
+          tlNames = r.tl.map((v) => ({ name: members[v.idx].name, arrive: v.arrive, issue: v.issue }))
+          travel = r.tl.reduce((a, v) => a + v.travel, 0)
+        }
+        ordered.forEach((p, k) => moves.push({ id: p.id, day: d, position: existing.length + k }))
+        out.push({ day: d, names: tlNames, travelMin: travel })
+      }
+      setResult({
+        title: 'Proposed plan',
+        moves,
+        groups: out,
+        note: `Places that are close together are grouped into the same day (up to ${cap} per day).${ideas.length > cap * ds.length ? ` ${ideas.length - cap * ds.length} places don't fit; raise the limit or choose more days.` : ''}`,
+      })
+    } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
+  }
+
+  return (
+    <Sheet title="Optimize" onClose={onClose} right={result ? <button className="btn-plain font-semibold" onClick={() => { onApply(result.moves); onClose() }}>Apply</button> : undefined}>
+      <div className="space-y-4 p-4">
+        <Segmented<Mode> label="What to optimize" value={mode} onChange={(m) => { setMode(m); setResult(null); setErr('') }} options={[{ value: 'day', label: 'Reorder a day' }, { value: 'plan', label: 'Plan ideas into days' }]} />
+
+        {mode === 'day' ? (
+          <div className="card space-y-3 p-3">
+            <div>
+              <label className="field-label" htmlFor="od">Day</label>
+              <select id="od" className="input" value={day} onChange={(e) => { setDay(Number(e.target.value)); setResult(null) }}>
+                {days.map((d) => <option key={d} value={d}>{dayLabel(d, trip.startDate)} ({byDay.get(d)?.length ?? 0} places)</option>)}
+              </select>
+            </div>
+            <div className="flex gap-3">
+              <div className="flex-1">
+                <label className="field-label" htmlFor="os">Day starts at</label>
+                <input id="os" type="time" className="input" value={start} onChange={(e) => setStart(e.target.value || '09:00')} />
+              </div>
+            </div>
+            <label className="flex min-h-[44px] items-center gap-3">
+              <input type="checkbox" className="h-6 w-6 accent-[var(--tint)]" checked={fixedStart} onChange={(e) => setFixedStart(e.target.checked)} />
+              <span>Keep the first stop first<span className="footnote block">For example your hotel</span></span>
+            </label>
+            <button className="btn btn-block" disabled={busy} onClick={runDay}>{busy ? <Spinner /> : 'Find best order'}</button>
+          </div>
+        ) : (
+          <div className="card space-y-3 p-3">
+            <p className="footnote">{ideas.length} idea{ideas.length === 1 ? '' : 's'} will be grouped by how close they are.</p>
+            <fieldset>
+              <legend className="field-label">Days to fill</legend>
+              <div className="flex flex-wrap gap-2">
+                {days.map((d) => <button key={d} className="chip" aria-pressed={targets.includes(d)} onClick={() => setTargets((t) => (t.includes(d) ? t.filter((x) => x !== d) : [...t, d]))}>Day {d}</button>)}
+              </div>
+            </fieldset>
+            <div className="flex items-center gap-3">
+              <span className="flex-1" id="cap-l">Max places per day</span>
+              <div className="flex items-center gap-1" role="group" aria-labelledby="cap-l">
+                <button className="btn-tint" onClick={() => setCap(Math.max(1, cap - 1))} aria-label="Fewer">−</button>
+                <span className="w-8 text-center tabular-nums">{cap}</span>
+                <button className="btn-tint" onClick={() => setCap(Math.min(12, cap + 1))} aria-label="More">+</button>
+              </div>
+            </div>
+            <label className="flex min-h-[44px] items-center gap-3">
+              <input type="checkbox" className="h-6 w-6 accent-[var(--tint)]" checked={tidy} onChange={(e) => setTidy(e.target.checked)} />
+              <span>Also order each day for the shortest travel</span>
+            </label>
+            <button className="btn btn-block" disabled={busy} onClick={runPlan}>{busy ? <Spinner /> : 'Suggest a plan'}</button>
+          </div>
+        )}
+
+        {err && <p role="alert" className="text-sm text-danger">{err}</p>}
+        {result && (
+          <div className="space-y-3" aria-live="polite">
+            <h3 className="section-title !m-0">{result.title}</h3>
+            <p className="footnote">{result.note}</p>
+            {result.groups.map((g) => (
+              <div key={g.day} className="card p-3">
+                <div className="font-semibold">{dayLabel(g.day, trip.startDate)}{g.travelMin > 0 && <span className="footnote font-normal"> · {formatDuration(g.travelMin * 60)} on the road</span>}</div>
+                <ol className="mt-1 space-y-1">
+                  {g.names.map((n, i) => (
+                    <li key={i} className="flex gap-2 text-[0.9375rem]">
+                      <span className="w-12 shrink-0 tabular-nums text-secondary">{n.arrive !== undefined ? fromMinutes(n.arrive) : ''}</span>
+                      <span className="min-w-0 flex-1">{n.name}{n.issue && <span className="text-danger"> ⚠ {issueText(n.issue)}</span>}</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            ))}
+            <button className="btn btn-block" onClick={() => { onApply(result.moves); onClose() }}>Apply this plan</button>
+            <p className="footnote">Nothing changes until you tap Apply. Times assume the average speed on real roads (OpenStreetMap routing) and the time you spend at each place.</p>
+          </div>
+        )}
+      </div>
+    </Sheet>
+  )
+}

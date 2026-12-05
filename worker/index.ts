@@ -1,10 +1,26 @@
 import { Hono } from 'hono'
 import { RESOLVE_ALLOWED_HOSTS, unwrapConsent, validLatLng } from '../src/lib/links'
 import { validateExpense } from '../src/lib/expense'
-import type { Expense, Payment, Place, SearchResult, Traveler, TripMeta } from '../src/types'
+import type { ChecklistItem, Expense, Payment, Place, Reservation, SearchResult, Traveler, TripMeta } from '../src/types'
 
 type Env = { Bindings: { DB: D1Database } }
 const app = new Hono<Env>()
+
+// Trip data is private to whoever holds the link: never let shared caches keep API responses.
+app.use('/api/*', async (c, next) => {
+  await next()
+  const res = new Response(c.res.body, c.res)
+  if (!res.headers.has('Cache-Control')) res.headers.set('Cache-Control', 'no-store')
+  res.headers.set('X-Content-Type-Options', 'nosniff')
+  res.headers.set('Referrer-Policy', 'no-referrer')
+  c.res = res
+})
+
+// Reject oversized bodies early (every legitimate request here is tiny)
+app.use('/api/*', async (c, next) => {
+  if (Number(c.req.header('content-length') ?? 0) > 300_000) return c.json({ error: 'Request too large' }, 413)
+  await next()
+})
 
 const ALPHABET = 'abcdefghijkmnpqrstuvwxyz23456789'
 function randomId(len: number): string {
@@ -34,6 +50,22 @@ async function loadTrip(db: D1Database, token: string): Promise<{ row: TripRow; 
 const touch = (db: D1Database, tripId: string) =>
   db.prepare('UPDATE trips SET rev = rev + 1, updated_at = ?2 WHERE id = ?1').bind(tripId, Date.now())
 
+const UA = 'pergiyuk/0.3 (personal trip planning app)'
+// Cloudflare's free D1 allows 50 queries per request, so batches stay well below that.
+const LIMITS = { places: 400, expenses: 1500, reservations: 200, checklist: 500, moves: 40 }
+const clampDuration = (v: unknown) => Math.min(24 * 60, Math.max(5, Math.round(Number(v) || 60)))
+
+async function osmHours(osm: string): Promise<string | null> {
+  try {
+    const r = await fetch(`https://api.openstreetmap.org/api/0.6/${osm}.json`, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(2500) })
+    if (!r.ok) return null
+    const d = (await r.json()) as { elements?: { tags?: Record<string, string> }[] }
+    return d.elements?.[0]?.tags?.opening_hours?.slice(0, 300) ?? null
+  } catch {
+    return null
+  }
+}
+
 const str = (v: unknown, max: number): string => (typeof v === 'string' ? v.slice(0, max) : '')
 const isDate = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
 const isTime = (v: unknown): v is string => typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v)
@@ -47,6 +79,7 @@ function rowToExpense(r: Record<string, unknown>): Expense {
     id: r.id as string, title: r.title as string, date: r.date as string, currency: r.currency as string,
     payerId: r.payer_id as string, category: r.category as string, notes: r.notes as string,
     items: JSON.parse(r.items as string), adjustments: JSON.parse(r.adjustments as string), rate: (r.rate as number | null) ?? null,
+    payers: r.payers ? JSON.parse(r.payers as string) : null,
   }
 }
 
@@ -75,20 +108,23 @@ app.get('/api/trips/:token', async (c) => {
   const since = Number(c.req.query('since'))
   if (since && since === found.row.rev) return c.json({ unchanged: true, rev: found.row.rev })
   const { results } = await c.env.DB.prepare(
-    'SELECT id, day, position, name, address, lat, lng, time, notes FROM places WHERE trip_id = ?1 ORDER BY day IS NOT NULL, day, position',
+    'SELECT id, day, position, name, address, lat, lng, time, notes, duration, hours, osm FROM places WHERE trip_id = ?1 ORDER BY day IS NOT NULL, day, position',
   )
     .bind(found.row.id)
     .all<Place>()
-  const [tr, ex, pa] = await c.env.DB.batch([
+  const [tr, ex, pa, rs, ck] = await c.env.DB.batch([
     c.env.DB.prepare('SELECT id, name FROM travelers WHERE trip_id = ?1 ORDER BY position').bind(found.row.id),
     c.env.DB.prepare('SELECT * FROM expenses WHERE trip_id = ?1 ORDER BY date, updated_at').bind(found.row.id),
     c.env.DB.prepare('SELECT id, from_id, to_id, amount, currency, date, rate FROM payments WHERE trip_id = ?1 ORDER BY date, updated_at').bind(found.row.id),
+    c.env.DB.prepare('SELECT id, kind, title, confirmation, starts, ends, address, notes FROM reservations WHERE trip_id = ?1 ORDER BY starts IS NULL, starts').bind(found.row.id),
+    c.env.DB.prepare('SELECT id, list, text, done, position FROM checklist_items WHERE trip_id = ?1 ORDER BY list, position').bind(found.row.id),
   ])
+  const checklist = (ck.results as Record<string, unknown>[]).map((r) => ({ ...r, done: !!r.done })) as unknown as ChecklistItem[]
   const expenses = (ex.results as Record<string, unknown>[]).map(rowToExpense)
   const payments = (pa.results as Record<string, unknown>[]).map((r) => ({
     id: r.id, fromId: r.from_id, toId: r.to_id, amount: r.amount, currency: r.currency, date: r.date, rate: r.rate,
   })) as Payment[]
-  return c.json({ trip: toMeta(found.row, found.canEdit), places: results, travelers: tr.results as unknown as Traveler[], expenses, payments })
+  return c.json({ trip: toMeta(found.row, found.canEdit), places: results, travelers: tr.results as unknown as Traveler[], expenses, payments, reservations: rs.results as unknown as Reservation[], checklist })
 })
 
 app.patch('/api/trips/:token', async (c) => {
@@ -135,6 +171,10 @@ app.post('/api/trips/:token/places', async (c) => {
   const last = await c.env.DB.prepare('SELECT COALESCE(MAX(position), -1) AS p FROM places WHERE trip_id = ?1 AND day IS ?2')
     .bind(found.row.id, day)
     .first<{ p: number }>()
+  const count = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM places WHERE trip_id = ?1').bind(found.row.id).first<{ n: number }>()
+  if ((count?.n ?? 0) >= LIMITS.places) return c.json({ error: `A trip can have up to ${LIMITS.places} places` }, 400)
+  const osm = typeof b.osm === 'string' && /^(node|way|relation)\/\d{1,15}$/.test(b.osm) ? b.osm : null
+  const given = typeof b.hours === 'string' ? b.hours.slice(0, 300) : null
   const place: Place = {
     id: randomId(12),
     day,
@@ -145,11 +185,14 @@ app.post('/api/trips/:token/places', async (c) => {
     lng,
     time: isTime(b.time) ? b.time : null,
     notes: str(b.notes, 2000),
+    duration: clampDuration(b.duration),
+    hours: given ?? (osm ? await osmHours(osm) : null),
+    osm,
   }
   await c.env.DB.batch([
     c.env.DB.prepare(
-      'INSERT INTO places (id, trip_id, day, position, name, address, lat, lng, time, notes, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)',
-    ).bind(place.id, found.row.id, place.day, place.position, place.name, place.address, place.lat, place.lng, place.time, place.notes, Date.now()),
+      'INSERT INTO places (id, trip_id, day, position, name, address, lat, lng, time, notes, duration, hours, osm, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)',
+    ).bind(place.id, found.row.id, place.day, place.position, place.name, place.address, place.lat, place.lng, place.time, place.notes, place.duration, place.hours, place.osm, Date.now()),
     touch(c.env.DB, found.row.id),
   ])
   return c.json({ place })
@@ -165,6 +208,8 @@ app.patch('/api/trips/:token/places/:id', async (c) => {
   if (typeof b.name === 'string' && b.name.trim()) (sets.push('name = ?'), vals.push(b.name.slice(0, 200).trim()))
   if (typeof b.notes === 'string') (sets.push('notes = ?'), vals.push(b.notes.slice(0, 2000)))
   if ('time' in b) (sets.push('time = ?'), vals.push(isTime(b.time) ? b.time : null))
+  if ('duration' in b) (sets.push('duration = ?'), vals.push(clampDuration(b.duration)))
+  if ('hours' in b) (sets.push('hours = ?'), vals.push(typeof b.hours === 'string' && b.hours.trim() ? b.hours.slice(0, 300) : null))
   if (!sets.length) return c.json({ error: 'Nothing to update' }, 400)
   sets.push('updated_at = ?')
   vals.push(Date.now())
@@ -192,7 +237,8 @@ app.post('/api/trips/:token/reorder', async (c) => {
   if (!found) return c.json({ error: 'Trip not found' }, 404)
   if (!found.canEdit) return c.json({ error: 'View-only link' }, 403)
   const b = await c.req.json().catch(() => ({}))
-  const moves: { id: string; day: number | null; position: number }[] = Array.isArray(b.moves) ? b.moves.slice(0, 500) : []
+  if (Array.isArray(b.moves) && b.moves.length > LIMITS.moves) return c.json({ error: `At most ${LIMITS.moves} moves per request` }, 400)
+  const moves: { id: string; day: number | null; position: number }[] = Array.isArray(b.moves) ? b.moves : []
   const stmts = []
   for (const m of moves) {
     const day = m.day === null ? null : Math.floor(Number(m.day))
@@ -213,7 +259,11 @@ app.post('/api/trips/:token/reorder', async (c) => {
 
 // ---------- Place search (Photon, fallback Nominatim), cached at the edge ----------
 
-const UA = 'trip-planner/0.1 (personal trip planning app)'
+
+function osmRef(type: string | undefined, id: string | number | undefined): string | null {
+  const t = type === 'N' ? 'node' : type === 'W' ? 'way' : type === 'R' ? 'relation' : null
+  return t && id ? `${t}/${id}` : null
+}
 
 interface PhotonFeature {
   geometry: { coordinates: [number, number] }
@@ -236,6 +286,7 @@ async function searchPlaces(q: string, lat?: number, lng?: number): Promise<Sear
         address: photonAddress(f.properties),
         lat: f.geometry.coordinates[1],
         lng: f.geometry.coordinates[0],
+        osm: osmRef(f.properties.osm_type, f.properties.osm_id),
       }))
       if (out.length) return out
     }
@@ -246,8 +297,11 @@ async function searchPlaces(q: string, lat?: number, lng?: number): Promise<Sear
     headers: { 'User-Agent': UA },
   })
   if (!r.ok) throw new Error(`Geocoder error ${r.status}`)
-  const data = (await r.json()) as { name?: string; display_name: string; lat: string; lon: string }[]
-  return data.map((d) => ({ name: d.name || d.display_name.split(',')[0], address: d.display_name, lat: +d.lat, lng: +d.lon }))
+  const data = (await r.json()) as { name?: string; display_name: string; lat: string; lon: string; osm_type?: string; osm_id?: number }[]
+  return data.map((d) => ({
+    name: d.name || d.display_name.split(',')[0], address: d.display_name, lat: +d.lat, lng: +d.lon,
+    osm: d.osm_type && d.osm_id ? `${d.osm_type}/${d.osm_id}` : null,
+  }))
 }
 
 app.get('/api/search', async (c) => {
@@ -367,9 +421,12 @@ app.put('/api/trips/:token/expenses/:id', async (c) => {
   const b = (await c.req.json().catch(() => null)) as Expense | null
   if (!b || !Array.isArray(b.items) || !Array.isArray(b.adjustments) || b.items.length > 200 || b.adjustments.length > 20) return c.json({ error: 'Invalid expense' }, 400)
   const { results } = await c.env.DB.prepare('SELECT id FROM travelers WHERE trip_id = ?1').bind(g.row.id).all<{ id: string }>()
+  const nExp = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM expenses WHERE trip_id = ?1 AND id != ?2').bind(g.row.id, id).first<{ n: number }>()
+  if ((nExp?.n ?? 0) >= LIMITS.expenses) return c.json({ error: 'Too many expenses' }, 400)
   const e: Expense = {
     id, title: str(b.title, 200), date: str(b.date, 10), currency: str(b.currency, 3), payerId: str(b.payerId, 40),
     category: str(b.category, 40), notes: str(b.notes, 2000), rate: b.rate && b.rate > 0 ? Number(b.rate) : null,
+    payers: b.payers && typeof b.payers === 'object' ? Object.fromEntries(Object.entries(b.payers).map(([k, v]) => [k, Number(v)])) : null,
     items: b.items.map((i) => ({ id: str(i.id, 40), name: str(i.name, 200), amount: Number(i.amount), mode: i.mode, shares: i.shares ?? {} })),
     adjustments: b.adjustments.map((a) => ({ id: str(a.id, 40), label: str(a.label, 80), amount: Number(a.amount) })),
   }
@@ -378,12 +435,12 @@ app.put('/api/trips/:token/expenses/:id', async (c) => {
   if (err) return c.json({ error: err }, 400)
   await c.env.DB.batch([
     c.env.DB.prepare(
-      `INSERT INTO expenses (id, trip_id, title, date, currency, payer_id, category, notes, items, adjustments, rate, updated_at)
-       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+      `INSERT INTO expenses (id, trip_id, title, date, currency, payer_id, category, notes, items, adjustments, rate, payers, updated_at)
+       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?13,?12)
        ON CONFLICT(id) DO UPDATE SET title=excluded.title, date=excluded.date, currency=excluded.currency, payer_id=excluded.payer_id,
-         category=excluded.category, notes=excluded.notes, items=excluded.items, adjustments=excluded.adjustments, rate=excluded.rate, updated_at=excluded.updated_at
+         category=excluded.category, notes=excluded.notes, items=excluded.items, adjustments=excluded.adjustments, rate=excluded.rate, payers=excluded.payers, updated_at=excluded.updated_at
        WHERE expenses.trip_id = excluded.trip_id`,
-    ).bind(e.id, g.row.id, e.title, e.date, e.currency, e.payerId, e.category, e.notes, JSON.stringify(e.items), JSON.stringify(e.adjustments), e.rate, Date.now()),
+    ).bind(e.id, g.row.id, e.title, e.date, e.currency, e.payerId, e.category, e.notes, JSON.stringify(e.items), JSON.stringify(e.adjustments), e.rate, Date.now(), e.payers ? JSON.stringify(e.payers) : null),
     touch(c.env.DB, g.row.id),
   ])
   return c.json({ ok: true })
@@ -470,6 +527,102 @@ app.get('/api/fx', async (c) => {
   } catch {
     return c.json({ error: `Couldn't get a ${from}→${to} rate. Enter one manually.` }, 502)
   }
+})
+
+// ---------- Reservations & checklists ----------
+
+const KINDS = ['hotel', 'flight', 'train', 'bus', 'car', 'activity', 'restaurant', 'other']
+const isStamp = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}(T([01]\d|2[0-3]):[0-5]\d)?$/.test(v)
+
+app.put('/api/trips/:token/reservations/:id', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  const id = c.req.param('id')
+  const b = await c.req.json().catch(() => null)
+  if (!b || !ID_RE.test(id) || !KINDS.includes(b.kind) || !str(b.title, 200).trim()) return c.json({ error: 'Invalid booking' }, 400)
+  const n = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM reservations WHERE trip_id = ?1 AND id != ?2').bind(g.row.id, id).first<{ n: number }>()
+  if ((n?.n ?? 0) >= LIMITS.reservations) return c.json({ error: 'Too many bookings' }, 400)
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO reservations (id, trip_id, kind, title, confirmation, starts, ends, address, notes, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+       ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, title=excluded.title, confirmation=excluded.confirmation, starts=excluded.starts, ends=excluded.ends,
+         address=excluded.address, notes=excluded.notes, updated_at=excluded.updated_at WHERE reservations.trip_id = excluded.trip_id`,
+    ).bind(id, g.row.id, b.kind, str(b.title, 200).trim(), str(b.confirmation, 100), isStamp(b.starts) ? b.starts : null, isStamp(b.ends) ? b.ends : null, str(b.address, 300), str(b.notes, 2000), Date.now()),
+    touch(c.env.DB, g.row.id),
+  ])
+  return c.json({ ok: true })
+})
+
+app.delete('/api/trips/:token/reservations/:id', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  await c.env.DB.batch([c.env.DB.prepare('DELETE FROM reservations WHERE id = ?1 AND trip_id = ?2').bind(c.req.param('id'), g.row.id), touch(c.env.DB, g.row.id)])
+  return c.json({ ok: true })
+})
+
+app.put('/api/trips/:token/checklist/:id', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  const id = c.req.param('id')
+  const b = await c.req.json().catch(() => null)
+  const text = str(b?.text, 200).trim()
+  if (!b || !ID_RE.test(id) || !['packing', 'todo'].includes(b.list) || !text) return c.json({ error: 'Invalid item' }, 400)
+  const n = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM checklist_items WHERE trip_id = ?1 AND id != ?2').bind(g.row.id, id).first<{ n: number }>()
+  if ((n?.n ?? 0) >= LIMITS.checklist) return c.json({ error: 'Too many checklist items' }, 400)
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO checklist_items (id, trip_id, list, text, done, position, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)
+       ON CONFLICT(id) DO UPDATE SET text=excluded.text, done=excluded.done, position=excluded.position, updated_at=excluded.updated_at WHERE checklist_items.trip_id = excluded.trip_id`,
+    ).bind(id, g.row.id, b.list, text, b.done ? 1 : 0, Math.floor(Number(b.position)) || 0, Date.now()),
+    touch(c.env.DB, g.row.id),
+  ])
+  return c.json({ ok: true })
+})
+
+app.delete('/api/trips/:token/checklist/:id', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  await c.env.DB.batch([c.env.DB.prepare('DELETE FROM checklist_items WHERE id = ?1 AND trip_id = ?2').bind(c.req.param('id'), g.row.id), touch(c.env.DB, g.row.id)])
+  return c.json({ ok: true })
+})
+
+// ---------- Delete trip ----------
+
+app.delete('/api/trips/:token', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  await c.env.DB.prepare('DELETE FROM trips WHERE id = ?1').bind(g.row.id).run() // ON DELETE CASCADE removes the rest
+  return c.json({ ok: true })
+})
+
+// ---------- Travel times: OSRM on OpenStreetMap data (routing.openstreetmap.de, then the OSRM demo) ----------
+
+app.get('/api/matrix', async (c) => {
+  const profile = c.req.query('profile') === 'foot' ? 'foot' : 'car'
+  const raw = (c.req.query('coords') || '').split(';')
+  const pts = raw.map((p) => p.split(',').map(Number))
+  if (raw.length < 2 || raw.length > 25 || pts.some((p) => p.length !== 2 || !validLatLng(p[1], p[0]))) return c.json({ error: 'Bad coordinates' }, 400)
+  const coords = pts.map((p) => `${p[0].toFixed(5)},${p[1].toFixed(5)}`).join(';')
+  const cache = (caches as unknown as { default: Cache }).default
+  const key = new Request(`https://cache.invalid/matrix/${profile}/${coords}`)
+  const hit = await cache.match(key)
+  if (hit) return hit
+  const urls = [`https://routing.openstreetmap.de/routed-${profile}/table/v1/driving/${coords}?annotations=duration,distance`]
+  if (profile === 'car') urls.push(`https://router.project-osrm.org/table/v1/driving/${coords}?annotations=duration,distance`)
+  for (const url of urls) {
+    try {
+      const r = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(6000) })
+      if (!r.ok) continue
+      const d = (await r.json()) as { code: string; durations?: (number | null)[][]; distances?: (number | null)[][] }
+      if (d.code !== 'Ok' || !d.durations || !d.distances) continue
+      const res = new Response(JSON.stringify({ durations: d.durations, distances: d.distances }), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=86400' },
+      })
+      c.executionCtx.waitUntil(cache.put(key, res.clone()))
+      return res
+    } catch { /* try next */ }
+  }
+  return c.json({ error: 'Routing is unavailable' }, 502)
 })
 
 app.all('/api/*', (c) => c.json({ error: 'Not found' }, 404))
