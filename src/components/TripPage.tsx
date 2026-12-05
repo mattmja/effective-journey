@@ -6,11 +6,12 @@ import {
 import { SortableContext, arrayMove, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { api, savedTrips } from '../api'
 import { navigate } from '../App'
-import type { Place, SearchResult, TripMeta } from '../types'
+import type { Expense, Payment, Place, SearchResult, Traveler, TripMeta } from '../types'
 import { IDEAS, buildLayout, containerKey, dayColor, dayLabel, keyToDay, type Layout } from '../lib/days'
 import { haversineKm } from '../lib/geo'
 import AddPlace from './AddPlace'
 import MapView from './MapView'
+import MoneyPane from './MoneyPane'
 import PlaceCard from './PlaceCard'
 
 const POLL_MS = 5000
@@ -33,8 +34,11 @@ function Column({ id, title, subtitle, children }: { id: string; title: string; 
 export default function TripPage({ token }: { token: string }) {
   const [trip, setTrip] = useState<TripMeta | null>(null)
   const [places, setPlaces] = useState<Place[]>([])
+  const [travelers, setTravelers] = useState<Traveler[]>([])
+  const [expenses, setExpenses] = useState<Expense[]>([])
+  const [payments, setPayments] = useState<Payment[]>([])
   const [error, setError] = useState('')
-  const [tab, setTab] = useState<'plan' | 'map'>('plan')
+  const [tab, setTab] = useState<'plan' | 'map' | 'money'>('plan')
   const [mapDay, setMapDay] = useState<number | 'all'>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [drag, setDrag] = useState<{ id: string; layout: Layout } | null>(null)
@@ -43,10 +47,13 @@ export default function TripPage({ token }: { token: string }) {
   const inflight = useRef(0) // pending local mutations; polling pauses while > 0
   const rev = useRef(0)
 
-  const apply = useCallback((t: TripMeta, p: Place[]) => {
+  const apply = useCallback((t: TripMeta, p: Place[], tr: Traveler[], ex: Expense[], pa: Payment[]) => {
     rev.current = t.rev
     setTrip(t)
     setPlaces(p)
+    setTravelers(tr)
+    setExpenses(ex)
+    setPayments(pa)
     savedTrips.upsert({ token, title: t.title, canEdit: t.canEdit })
     document.title = `${t.title} · Pergiyuk`
   }, [token])
@@ -55,7 +62,7 @@ export default function TripPage({ token }: { token: string }) {
     try {
       const r = await api.getTrip(token, force ? undefined : rev.current)
       if ('unchanged' in r) return
-      apply(r.trip, r.places)
+      apply(r.trip, r.places, r.travelers, r.expenses, r.payments)
       setError('')
     } catch (e) {
       setError((e as Error).message)
@@ -86,6 +93,7 @@ export default function TripPage({ token }: { token: string }) {
     }
   }
 
+  const act = (request: () => Promise<unknown>) => mutate(() => {}, request)
   const canEdit = trip?.canEdit ?? false
   const derived = useMemo(() => (trip ? buildLayout(places, trip.days) : {}), [places, trip])
   const layout = drag?.layout ?? derived
@@ -240,6 +248,8 @@ export default function TripPage({ token }: { token: string }) {
     </div>
   )
 
+  const moneyPane = <MoneyPane token={token} trip={trip} travelers={travelers} expenses={expenses} payments={payments} act={act} />
+
   const mapPane = (
     <div className="flex h-full flex-col">
       <div className="flex gap-1 overflow-x-auto bg-white p-2 shadow-sm">
@@ -279,15 +289,15 @@ export default function TripPage({ token }: { token: string }) {
       {error && <div className="bg-red-50 px-3 py-1 text-sm text-red-700">{error}</div>}
 
       {/* Mobile: tabs. Desktop: split view */}
-      <div className="flex border-b bg-white lg:hidden">
-        {(['plan', 'map'] as const).map((t) => (
-          <button key={t} onClick={() => setTab(t)} className={`flex-1 p-2 text-sm font-medium ${tab === t ? 'border-b-2 border-teal-600 text-teal-700' : 'text-slate-500'}`}>
-            {t === 'plan' ? 'Itinerary' : 'Map'}
+      <div className="flex border-b bg-white">
+        {(['plan', 'map', 'money'] as const).map((t) => (
+          <button key={t} onClick={() => setTab(t)} className={`flex-1 p-2 text-sm font-medium ${t === 'map' ? 'lg:hidden ' : ''}${tab === t || (t === 'plan' && tab === 'map' && false) ? 'border-b-2 border-teal-600 text-teal-700' : 'text-slate-500'}`}>
+            {t === 'plan' ? 'Itinerary' : t === 'map' ? 'Map' : 'Money'}
           </button>
         ))}
       </div>
       <div className="min-h-0 flex-1 lg:flex">
-        <div className={`h-full overflow-y-auto lg:block lg:w-[28rem] lg:shrink-0 lg:border-r ${tab === 'plan' ? '' : 'hidden'}`}>{plan}</div>
+        <div className={`h-full overflow-y-auto lg:block lg:w-[28rem] lg:shrink-0 lg:border-r ${tab === 'map' ? 'hidden' : ''}`}>{tab === 'money' ? moneyPane : plan}</div>
         <div className={`h-full lg:block lg:flex-1 ${tab === 'map' ? '' : 'hidden'}`}>{mapPane}</div>
       </div>
     </div>

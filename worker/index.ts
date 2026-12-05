@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { RESOLVE_ALLOWED_HOSTS, unwrapConsent, validLatLng } from '../src/lib/links'
-import type { Place, SearchResult, TripMeta } from '../src/types'
+import { validateExpense } from '../src/lib/expense'
+import type { Expense, Payment, Place, SearchResult, Traveler, TripMeta } from '../src/types'
 
 type Env = { Bindings: { DB: D1Database } }
 const app = new Hono<Env>()
@@ -19,11 +20,12 @@ interface TripRow {
   start_date: string | null
   days: number
   rev: number
+  home_currency: string | null
 }
 
 async function loadTrip(db: D1Database, token: string): Promise<{ row: TripRow; canEdit: boolean } | null> {
   const row = await db
-    .prepare('SELECT id, edit_token, view_token, title, start_date, days, rev FROM trips WHERE edit_token = ?1 OR view_token = ?1')
+    .prepare('SELECT id, edit_token, view_token, title, start_date, days, rev, home_currency FROM trips WHERE edit_token = ?1 OR view_token = ?1')
     .bind(token)
     .first<TripRow>()
   return row ? { row, canEdit: row.edit_token === token } : null
@@ -37,7 +39,15 @@ const isDate = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{
 const isTime = (v: unknown): v is string => typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v)
 
 function toMeta(row: TripRow, canEdit: boolean): TripMeta {
-  return { title: row.title, startDate: row.start_date, days: row.days, rev: row.rev, canEdit }
+  return { title: row.title, startDate: row.start_date, days: row.days, rev: row.rev, canEdit, homeCurrency: row.home_currency }
+}
+
+function rowToExpense(r: Record<string, unknown>): Expense {
+  return {
+    id: r.id as string, title: r.title as string, date: r.date as string, currency: r.currency as string,
+    payerId: r.payer_id as string, category: r.category as string, notes: r.notes as string,
+    items: JSON.parse(r.items as string), adjustments: JSON.parse(r.adjustments as string), rate: (r.rate as number | null) ?? null,
+  }
 }
 
 // ---------- Trips ----------
@@ -69,7 +79,16 @@ app.get('/api/trips/:token', async (c) => {
   )
     .bind(found.row.id)
     .all<Place>()
-  return c.json({ trip: toMeta(found.row, found.canEdit), places: results })
+  const [tr, ex, pa] = await c.env.DB.batch([
+    c.env.DB.prepare('SELECT id, name FROM travelers WHERE trip_id = ?1 ORDER BY position').bind(found.row.id),
+    c.env.DB.prepare('SELECT * FROM expenses WHERE trip_id = ?1 ORDER BY date, updated_at').bind(found.row.id),
+    c.env.DB.prepare('SELECT id, from_id, to_id, amount, currency, date, rate FROM payments WHERE trip_id = ?1 ORDER BY date, updated_at').bind(found.row.id),
+  ])
+  const expenses = (ex.results as Record<string, unknown>[]).map(rowToExpense)
+  const payments = (pa.results as Record<string, unknown>[]).map((r) => ({
+    id: r.id, fromId: r.from_id, toId: r.to_id, amount: r.amount, currency: r.currency, date: r.date, rate: r.rate,
+  })) as Payment[]
+  return c.json({ trip: toMeta(found.row, found.canEdit), places: results, travelers: tr.results as unknown as Traveler[], expenses, payments })
 })
 
 app.patch('/api/trips/:token', async (c) => {
@@ -80,8 +99,9 @@ app.patch('/api/trips/:token', async (c) => {
   const title = typeof b.title === 'string' ? b.title.slice(0, 120).trim() || found.row.title : found.row.title
   const startDate = 'startDate' in b ? (isDate(b.startDate) ? b.startDate : null) : found.row.start_date
   const days = b.days !== undefined ? Math.min(60, Math.max(1, Math.floor(Number(b.days)) || found.row.days)) : found.row.days
+  const home = 'homeCurrency' in b ? (typeof b.homeCurrency === 'string' && /^[A-Z]{3}$/.test(b.homeCurrency) ? b.homeCurrency : null) : found.row.home_currency
   const stmts = [
-    c.env.DB.prepare('UPDATE trips SET title = ?2, start_date = ?3, days = ?4 WHERE id = ?1').bind(found.row.id, title, startDate, days),
+    c.env.DB.prepare('UPDATE trips SET title = ?2, start_date = ?3, days = ?4, home_currency = ?5 WHERE id = ?1').bind(found.row.id, title, startDate, days, home),
   ]
   if (days < found.row.days) {
     // Days removed: move their places back to the ideas list rather than deleting them
@@ -281,6 +301,175 @@ app.get('/api/resolve', async (c) => {
     break
   }
   return c.json({ finalUrl: current })
+})
+
+// ---------- Travelers, expenses, payments ----------
+
+const ID_RE = /^[a-z0-9-]{6,40}$/
+type Guard = { row: TripRow } | Response
+
+async function editable(c: { env: Env['Bindings']; req: { param(k: string): string }; json: (b: unknown, s?: 400 | 403 | 404 | 409) => Response }): Promise<Guard> {
+  const found = await loadTrip(c.env.DB, c.req.param('token'))
+  if (!found) return c.json({ error: 'Trip not found' }, 404)
+  if (!found.canEdit) return c.json({ error: 'View-only link' }, 403)
+  return { row: found.row }
+}
+
+app.post('/api/trips/:token/travelers', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  const b = await c.req.json().catch(() => ({}))
+  const name = str(b.name, 60).trim()
+  if (!name) return c.json({ error: 'Name required' }, 400)
+  const count = await c.env.DB.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(position), -1) AS p FROM travelers WHERE trip_id = ?1').bind(g.row.id).first<{ n: number; p: number }>()
+  if ((count?.n ?? 0) >= 30) return c.json({ error: 'Too many travelers' }, 400)
+  const traveler: Traveler = { id: randomId(10), name }
+  await c.env.DB.batch([
+    c.env.DB.prepare('INSERT INTO travelers (id, trip_id, name, position) VALUES (?1,?2,?3,?4)').bind(traveler.id, g.row.id, name, (count?.p ?? -1) + 1),
+    touch(c.env.DB, g.row.id),
+  ])
+  return c.json({ traveler })
+})
+
+app.patch('/api/trips/:token/travelers/:id', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  const name = str((await c.req.json().catch(() => ({}))).name, 60).trim()
+  if (!name) return c.json({ error: 'Name required' }, 400)
+  await c.env.DB.batch([
+    c.env.DB.prepare('UPDATE travelers SET name = ?3 WHERE id = ?1 AND trip_id = ?2').bind(c.req.param('id'), g.row.id, name),
+    touch(c.env.DB, g.row.id),
+  ])
+  return c.json({ ok: true })
+})
+
+app.delete('/api/trips/:token/travelers/:id', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  const id = c.req.param('id')
+  const [ex, pa] = await c.env.DB.batch([
+    c.env.DB.prepare('SELECT payer_id, items FROM expenses WHERE trip_id = ?1').bind(g.row.id),
+    c.env.DB.prepare('SELECT from_id, to_id FROM payments WHERE trip_id = ?1').bind(g.row.id),
+  ])
+  const used =
+    (ex.results as { payer_id: string; items: string }[]).some((e) => e.payer_id === id || e.items.includes(`"${id}"`)) ||
+    (pa.results as { from_id: string; to_id: string }[]).some((p) => p.from_id === id || p.to_id === id)
+  if (used) return c.json({ error: 'This person is part of expenses or payments. Remove those first (or just rename them).' }, 409)
+  await c.env.DB.batch([c.env.DB.prepare('DELETE FROM travelers WHERE id = ?1 AND trip_id = ?2').bind(id, g.row.id), touch(c.env.DB, g.row.id)])
+  return c.json({ ok: true })
+})
+
+app.put('/api/trips/:token/expenses/:id', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  const id = c.req.param('id')
+  if (!ID_RE.test(id)) return c.json({ error: 'Bad id' }, 400)
+  const b = (await c.req.json().catch(() => null)) as Expense | null
+  if (!b || !Array.isArray(b.items) || !Array.isArray(b.adjustments) || b.items.length > 200 || b.adjustments.length > 20) return c.json({ error: 'Invalid expense' }, 400)
+  const { results } = await c.env.DB.prepare('SELECT id FROM travelers WHERE trip_id = ?1').bind(g.row.id).all<{ id: string }>()
+  const e: Expense = {
+    id, title: str(b.title, 200), date: str(b.date, 10), currency: str(b.currency, 3), payerId: str(b.payerId, 40),
+    category: str(b.category, 40), notes: str(b.notes, 2000), rate: b.rate && b.rate > 0 ? Number(b.rate) : null,
+    items: b.items.map((i) => ({ id: str(i.id, 40), name: str(i.name, 200), amount: Number(i.amount), mode: i.mode, shares: i.shares ?? {} })),
+    adjustments: b.adjustments.map((a) => ({ id: str(a.id, 40), label: str(a.label, 80), amount: Number(a.amount) })),
+  }
+  if (!e.items.every((i) => ['equal', 'units', 'exact'].includes(i.mode) && Object.values(i.shares).every((v) => Number.isFinite(v)))) return c.json({ error: 'Invalid item' }, 400)
+  const err = validateExpense(e, results.map((r) => r.id))
+  if (err) return c.json({ error: err }, 400)
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO expenses (id, trip_id, title, date, currency, payer_id, category, notes, items, adjustments, rate, updated_at)
+       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+       ON CONFLICT(id) DO UPDATE SET title=excluded.title, date=excluded.date, currency=excluded.currency, payer_id=excluded.payer_id,
+         category=excluded.category, notes=excluded.notes, items=excluded.items, adjustments=excluded.adjustments, rate=excluded.rate, updated_at=excluded.updated_at
+       WHERE expenses.trip_id = excluded.trip_id`,
+    ).bind(e.id, g.row.id, e.title, e.date, e.currency, e.payerId, e.category, e.notes, JSON.stringify(e.items), JSON.stringify(e.adjustments), e.rate, Date.now()),
+    touch(c.env.DB, g.row.id),
+  ])
+  return c.json({ ok: true })
+})
+
+app.delete('/api/trips/:token/expenses/:id', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  await c.env.DB.batch([c.env.DB.prepare('DELETE FROM expenses WHERE id = ?1 AND trip_id = ?2').bind(c.req.param('id'), g.row.id), touch(c.env.DB, g.row.id)])
+  return c.json({ ok: true })
+})
+
+app.put('/api/trips/:token/payments/:id', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  const id = c.req.param('id')
+  const b = (await c.req.json().catch(() => null)) as Payment | null
+  if (!b || !ID_RE.test(id) || !Number.isSafeInteger(b.amount) || b.amount <= 0 || !/^[A-Z]{3}$/.test(b.currency) || !isDate(b.date) || b.fromId === b.toId) {
+    return c.json({ error: 'Invalid payment' }, 400)
+  }
+  const { results } = await c.env.DB.prepare('SELECT id FROM travelers WHERE trip_id = ?1').bind(g.row.id).all<{ id: string }>()
+  const ids = new Set(results.map((r) => r.id))
+  if (!ids.has(b.fromId) || !ids.has(b.toId)) return c.json({ error: 'Unknown person' }, 400)
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO payments (id, trip_id, from_id, to_id, amount, currency, date, rate, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+       ON CONFLICT(id) DO UPDATE SET from_id=excluded.from_id, to_id=excluded.to_id, amount=excluded.amount, currency=excluded.currency,
+         date=excluded.date, rate=excluded.rate, updated_at=excluded.updated_at WHERE payments.trip_id = excluded.trip_id`,
+    ).bind(id, g.row.id, b.fromId, b.toId, b.amount, b.currency, b.date, b.rate && b.rate > 0 ? b.rate : null, Date.now()),
+    touch(c.env.DB, g.row.id),
+  ])
+  return c.json({ ok: true })
+})
+
+app.delete('/api/trips/:token/payments/:id', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  await c.env.DB.batch([c.env.DB.prepare('DELETE FROM payments WHERE id = ?1 AND trip_id = ?2').bind(c.req.param('id'), g.row.id), touch(c.env.DB, g.row.id)])
+  return c.json({ ok: true })
+})
+
+// ---------- Exchange rates: Frankfurter (ECB, historical) then Yahoo Finance (unofficial) ----------
+
+async function fetchRate(from: string, to: string, date: string): Promise<{ rate: number; source: string; date: string }> {
+  try {
+    const r = await fetch(`https://api.frankfurter.dev/v1/${date}?base=${from}&symbols=${to}`, { headers: { 'User-Agent': UA } })
+    if (r.ok) {
+      const d = (await r.json()) as { date: string; rates: Record<string, number> }
+      if (d.rates?.[to] > 0) return { rate: d.rates[to], source: 'ECB via Frankfurter', date: d.date }
+    }
+  } catch { /* try Yahoo */ }
+  // Yahoo's chart endpoint is unofficial (no API key) and may change; look back 7 days for weekends/holidays
+  const t = Date.parse(date + 'T00:00:00Z') / 1000
+  const r = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${from}${to}=X?period1=${t - 7 * 86400}&period2=${t + 86400}&interval=1d`, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; pergiyuk)' },
+  })
+  if (!r.ok) throw new Error(`Yahoo ${r.status}`)
+  const d = (await r.json()) as { chart: { result?: { timestamp: number[]; indicators: { quote: { close: (number | null)[] }[] } }[] } }
+  const res = d.chart.result?.[0]
+  const closes = res?.indicators.quote[0].close ?? []
+  for (let i = closes.length - 1; i >= 0; i--) {
+    if (closes[i]) return { rate: closes[i] as number, source: 'Yahoo Finance', date: new Date(res!.timestamp[i] * 1000).toISOString().slice(0, 10) }
+  }
+  throw new Error('No rate found')
+}
+
+app.get('/api/fx', async (c) => {
+  const from = (c.req.query('from') || '').toUpperCase()
+  const to = (c.req.query('to') || '').toUpperCase()
+  let date = c.req.query('date') || ''
+  if (!/^[A-Z]{3}$/.test(from) || !/^[A-Z]{3}$/.test(to) || !isDate(date)) return c.json({ error: 'Bad request' }, 400)
+  if (from === to) return c.json({ rate: 1, source: 'same currency', date })
+  const today = new Date().toISOString().slice(0, 10)
+  if (date > today) date = today
+  const cache = (caches as unknown as { default: Cache }).default
+  const key = new Request(`https://cache.invalid/fx/${from}/${to}/${date}`)
+  const hit = await cache.match(key)
+  if (hit) return hit
+  try {
+    const out = await fetchRate(from, to, date)
+    const res = new Response(JSON.stringify(out), { headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${date < today ? 604800 : 3600}` } })
+    c.executionCtx.waitUntil(cache.put(key, res.clone()))
+    return res
+  } catch {
+    return c.json({ error: `Couldn't get a ${from}→${to} rate. Enter one manually.` }, 502)
+  }
 })
 
 app.all('/api/*', (c) => c.json({ error: 'Not found' }, 404))
