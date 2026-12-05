@@ -1,4 +1,4 @@
-# Trip Planner
+# Pergiyuk
 
 A free, Wanderlog-style collaborative trip planner. **Hard rule: nothing here may cost money** (the only paid item is your `.my.id` domain).
 

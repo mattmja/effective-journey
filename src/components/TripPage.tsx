@@ -48,7 +48,7 @@ export default function TripPage({ token }: { token: string }) {
     setTrip(t)
     setPlaces(p)
     savedTrips.upsert({ token, title: t.title, canEdit: t.canEdit })
-    document.title = `${t.title} · Trip Planner`
+    document.title = `${t.title} · Pergiyuk`
   }, [token])
 
   const load = useCallback(async (force = false) => {

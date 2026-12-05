@@ -1,5 +1,5 @@
 {
-  "name": "trip-planner",
+  "name": "pergiyuk",
   "main": "worker/index.ts",
   "compatibility_date": "2025-09-01",
   "assets": {

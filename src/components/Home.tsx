@@ -26,7 +26,7 @@ export default function Home() {
 
   return (
     <div className="mx-auto max-w-xl p-4 pt-10">
-      <h1 className="text-3xl font-bold text-teal-700">Trip Planner</h1>
+      <h1 className="text-3xl font-bold text-teal-700">Pergiyuk</h1>
       <p className="mt-1 text-slate-600">Plan trips together. No accounts: share a link.</p>
 
       <form onSubmit={create} className="mt-6 space-y-3 rounded-xl bg-white p-4 shadow">
