@@ -1,0 +1,11 @@
+{
+  // Alternative to Workers Static Assets: the built app lives in a KV namespace and the Worker serves it.
+  // Used when assets can't be uploaded directly (CI with a proxied token). See `npm run deploy:kv`.
+  "name": "pergiyuk",
+  "main": "worker/index.ts",
+  "compatibility_date": "2025-09-01",
+  "d1_databases": [
+    { "binding": "DB", "database_name": "trips", "database_id": "1724cf05-944b-42e4-ac18-67fe3899033e", "migrations_dir": "migrations" }
+  ],
+  "kv_namespaces": [{ "binding": "ASSETS_KV", "id": "91d13f1b980d4579bc93bd72b7d7b80d" }]
+}

@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "maplibre-gl/dist/maplibre-gl.css";
 
 /* ---- Design tokens (Apple HIG inspired: system colours, grouped backgrounds, dark mode) ---- */
 :root {

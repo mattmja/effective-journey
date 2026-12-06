@@ -9,11 +9,11 @@ import type { Place, SearchResult, TripMeta } from '../types'
 import { IDEAS, buildLayout, dayColor, dayLabel, keyToDay, type Layout } from '../lib/days'
 import { fromMinutes, parseHours, weekdayIndex } from '../lib/hours'
 import { timeline, type Stop } from '../lib/optimize'
-import { formatDistance, formatDuration, getMatrix, type Matrix, type Profile } from '../lib/route'
+import { bestMatrix, formatDistance, formatDuration, getLegs, suggest, type Legs } from '../lib/route'
 import AddPlace from './AddPlace'
 import OptimizeSheet from './OptimizeSheet'
 import PlaceSheet from './PlaceSheet'
-import { Icon, Segmented } from './ui'
+import { Icon } from './ui'
 
 export const DAY_START = 9 * 60
 
@@ -79,8 +79,7 @@ export default function ItineraryPane({ token, trip, places, byId, canEdit, sele
   const [drag, setDrag] = useState<{ id: string; layout: Layout } | null>(null)
   const [openId, setOpenId] = useState<string | null>(null)
   const [optimizing, setOptimizing] = useState(false)
-  const [profile, setProfile] = useState<Profile>(() => (localStorage.getItem('profile') as Profile) || 'car')
-  const [routes, setRoutes] = useState<Record<string, { ids: string[]; m: Matrix; sig: string }>>({})
+  const [routes, setRoutes] = useState<Record<string, { ids: string[]; legs: Legs; sig: string }>>({})
 
   const derived = useMemo(() => buildLayout(places, trip.days), [places, trip.days])
   const layout = drag?.layout ?? derived
@@ -99,15 +98,15 @@ export default function ItineraryPane({ token, trip, places, byId, canEdit, sele
         const ids = (derived[`day-${d}`] ?? []).filter((id) => !id.startsWith('tmp-'))
         if (ids.length < 2 || ids.length > 25) continue
         const sorted = [...ids].sort()
-        const sig = `${profile}|${sorted.map((id) => { const p = byId.get(id)!; return `${id}:${p.lat},${p.lng}` }).join(';')}`
+        const sig = `${sorted.map((id) => { const p = byId.get(id)!; return `${id}:${p.lat},${p.lng}` }).join(';')}`
         if (routes[`d${d}`]?.sig === sig) continue
-        const m = await getMatrix(sorted.map((id) => byId.get(id)!), profile)
+        const legs = await getLegs(sorted.map((id) => byId.get(id)!))
         if (cancelled) return
-        setRoutes((r) => ({ ...r, [`d${d}`]: { ids: sorted, m, sig } }))
+        setRoutes((r) => ({ ...r, [`d${d}`]: { ids: sorted, legs, sig } }))
       }
     })()
     return () => { cancelled = true }
-  }, [derived, profile, trip.days]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [derived, trip.days]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const dayInfo = (day: number, ids: string[]) => {
     const r = routes[`d${day}`]
@@ -115,7 +114,7 @@ export default function ItineraryPane({ token, trip, places, byId, canEdit, sele
     const idx = (id: string) => r.ids.indexOf(id)
     const stops: Stop[] = r.ids.map((id) => { const p = byId.get(id)!; return { id, lat: p.lat, lng: p.lng, time: p.time, duration: p.duration, hours: parseHours(p.hours) } })
     const weekday = trip.startDate ? (weekdayIndex(trip.startDate) + day - 1) % 7 : null
-    const tl = timeline(ids.map(idx), stops, r.m.durations, DAY_START, weekday)
+    const tl = timeline(ids.map(idx), stops, bestMatrix(r.legs).durations, DAY_START, weekday)
     return { r, idx, tl: new Map(tl.map((v) => [r.ids[v.idx], v])) }
   }
 
@@ -181,10 +180,7 @@ export default function ItineraryPane({ token, trip, places, byId, canEdit, sele
       {canEdit && <div className="mx-3"><AddPlace days={trip.days} defaultDay={mapDay === 'all' ? null : mapDay} near={near} offline={offline} onAdd={onAdd} /></div>}
       {!canEdit && <p className="mx-3 rounded-xl bg-warn-bg p-3 text-sm text-warn">This is a view-only link: you can look but not change anything.</p>}
 
-      <div className="mx-3 mt-3 flex items-center gap-2">
-        <div className="flex-1"><Segmented<Profile> label="Travel mode for time estimates" value={profile} onChange={(v) => { setProfile(v); localStorage.setItem('profile', v) }} options={[{ value: 'car', label: 'Drive' }, { value: 'foot', label: 'Walk' }]} /></div>
-        {canEdit && places.length > 1 && <button className="btn-tint" onClick={() => setOptimizing(true)}><Icon.wand /> Optimize</button>}
-      </div>
+      {canEdit && places.length > 1 && <div className="mx-3 mt-3"><button className="btn-tint btn-block" onClick={() => setOptimizing(true)}><Icon.wand /> Optimize days</button></div>}
 
       <DndContext accessibility={{ announcements, screenReaderInstructions: { draggable: 'To move a place, press space to pick it up, use the arrow keys to move it, then press space to drop it. Press escape to cancel.' } }} sensors={sensors} collisionDetection={closestCorners} onDragStart={onDragStart} onDragOver={onDragOver} onDragEnd={onDragEnd} onDragCancel={() => { setDrag(null); setDragging(false) }}>
         {[...dayKeys, IDEAS].map((key) => {
@@ -200,8 +196,9 @@ export default function ItineraryPane({ token, trip, places, byId, canEdit, sele
                   const prev = ids[i - 1]
                   let leg = ''
                   if (info && prev) {
-                    const a = info.idx(prev), b = info.idx(id)
-                    leg = `${profile === 'car' ? '🚗' : '🚶'} ${formatDuration(info.r.m.durations[a][b])} · ${formatDistance(info.r.m.distances[a][b])}${info.r.m.estimated ? ' (est.)' : ''}`
+                    const sg = suggest(info.r.legs, info.idx(prev), info.idx(id))
+                    const alt = sg.mode === 'walk' ? `🚗 ${formatDuration(sg.rideSeconds)}` : sg.walkSeconds < 3600 ? `🚶 ${formatDuration(sg.walkSeconds)}` : ''
+                    leg = `${sg.mode === 'walk' ? '🚶 Walk' : '🚗 Taxi or drive'} ${formatDuration(sg.seconds)} · ${formatDistance(sg.meters)}${alt ? ` (or ${alt})` : ''}${sg.estimated ? ' · est.' : ''}`
                   }
                   const v = info?.tl.get(id)
                   const issue = v?.issue === 'closed' ? `Closed by the time you arrive (~${fromMinutes(v.arrive)})` : v?.issue === 'closes-early' ? 'May close before you finish' : v?.issue === 'late' ? 'You will arrive after the fixed time' : null
@@ -229,7 +226,7 @@ export default function ItineraryPane({ token, trip, places, byId, canEdit, sele
           onClose={() => setOpenId(null)}
         />
       )}
-      {optimizing && <OptimizeSheet trip={trip} places={places} profile={profile} onApply={onMove} onClose={() => setOptimizing(false)} />}
+      {optimizing && <OptimizeSheet trip={trip} places={places} onApply={onMove} onClose={() => setOptimizing(false)} />}
     </div>
   )
 }

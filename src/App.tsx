@@ -1,7 +1,8 @@
-import { Component, useEffect, useState, type ReactNode } from 'react'
+import { Component, Suspense, lazy, useEffect, useState, type ReactNode } from 'react'
 import Home from './components/Home'
-import TripPage from './components/TripPage'
 import { ToastProvider } from './components/ui'
+
+const TripPage = lazy(() => import('./components/TripPage'))
 
 export function navigate(path: string) {
   history.pushState(null, '', path)
@@ -35,7 +36,15 @@ export default function App() {
   const m = path.match(/^\/t\/([a-z0-9]+)/)
   return (
     <Boundary>
-      <ToastProvider>{m ? <TripPage key={m[1]} token={m[1]} /> : <Home />}</ToastProvider>
+      <ToastProvider>
+        {m ? (
+          <Suspense fallback={<div className="p-6 text-secondary" role="status">Loading trip…</div>}>
+            <TripPage key={m[1]} token={m[1]} />
+          </Suspense>
+        ) : (
+          <Home />
+        )}
+      </ToastProvider>
     </Boundary>
   )
 }

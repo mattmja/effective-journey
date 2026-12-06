@@ -66,3 +66,50 @@ export function formatDuration(seconds: number): string {
 }
 
 export const formatDistance = (metres: number): string => (metres < 950 ? `${Math.round(metres / 10) * 10} m` : `${(metres / 1000).toFixed(1)} km`)
+
+// ---------- Choosing a travel mode per leg ----------
+export interface Legs {
+  car: Matrix
+  foot: Matrix
+}
+
+/** Time to get a taxi/ride and get going, added to every ride. */
+export const RIDE_OVERHEAD_S = 300
+const WALK_MAX_S = 12 * 60
+
+export async function getLegs(pts: Pt[]): Promise<Legs> {
+  const [car, foot] = await Promise.all([getMatrix(pts, 'car'), getMatrix(pts, 'foot')])
+  return { car, foot }
+}
+
+export type Mode = 'walk' | 'ride'
+export interface Suggestion {
+  mode: Mode
+  seconds: number // door to door, for the suggested mode
+  meters: number
+  walkSeconds: number
+  rideSeconds: number
+  estimated: boolean
+}
+
+export function suggest(l: Legs, i: number, j: number): Suggestion {
+  const walkSeconds = l.foot.durations[i][j]
+  const rideSeconds = l.car.durations[i][j] + RIDE_OVERHEAD_S
+  const mode: Mode = walkSeconds <= WALK_MAX_S || walkSeconds <= rideSeconds ? 'walk' : 'ride'
+  return {
+    mode,
+    seconds: mode === 'walk' ? walkSeconds : rideSeconds,
+    meters: mode === 'walk' ? l.foot.distances[i][j] : l.car.distances[i][j],
+    walkSeconds,
+    rideSeconds,
+    estimated: l.car.estimated || l.foot.estimated,
+  }
+}
+
+/** Matrix of the best door-to-door time for every pair: what the optimizer and schedule use. */
+export function bestMatrix(l: Legs): Matrix {
+  const n = l.car.durations.length
+  const durations = Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => (i === j ? 0 : suggest(l, i, j).seconds)))
+  const distances = Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => (i === j ? 0 : suggest(l, i, j).meters)))
+  return { durations, distances, estimated: l.car.estimated || l.foot.estimated }
+}

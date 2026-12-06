@@ -3,7 +3,7 @@ import type { Place, TripMeta } from '../types'
 import { dayLabel } from '../lib/days'
 import { fromMinutes, parseHours, toMinutes, weekdayIndex } from '../lib/hours'
 import { clusterPlaces, optimizeOrder, timeline, type Stop, type Visit } from '../lib/optimize'
-import { formatDuration, getMatrix, type Matrix, type Profile } from '../lib/route'
+import { bestMatrix, formatDuration, getLegs, type Matrix } from '../lib/route'
 import { Segmented, Sheet, Spinner } from './ui'
 
 type Mode = 'day' | 'plan'
@@ -19,7 +19,7 @@ interface Result {
   note: string
 }
 
-export default function OptimizeSheet({ trip, places, profile, onApply, onClose }: { trip: TripMeta; places: Place[]; profile: Profile; onApply: (m: Move[]) => void; onClose: () => void }) {
+export default function OptimizeSheet({ trip, places, onApply, onClose }: { trip: TripMeta; places: Place[]; onApply: (m: Move[]) => void; onClose: () => void }) {
   const [mode, setMode] = useState<Mode>('day')
   const days = Array.from({ length: trip.days }, (_, i) => i + 1)
   const byDay = useMemo(() => {
@@ -44,7 +44,7 @@ export default function OptimizeSheet({ trip, places, profile, onApply, onClose 
 
   async function orderGroup(group: Place[], d: number, keepFirst: boolean, M?: Matrix) {
     const stops = group.map(toStop)
-    const m = M ?? (await getMatrix(group, profile))
+    const m = M ?? bestMatrix(await getLegs(group))
     const order = optimizeOrder(stops, m.durations, { fixedStart: keepFirst, startMin: toMinutes(start), weekday: weekdayOf(d) })
     const tl = timeline(order, stops, m.durations, toMinutes(start), weekdayOf(d))
     const current = timeline(group.map((_, i) => i), stops, m.durations, toMinutes(start), weekdayOf(d))
@@ -181,7 +181,7 @@ export default function OptimizeSheet({ trip, places, profile, onApply, onClose 
               </div>
             ))}
             <button className="btn btn-block" onClick={() => { onApply(result.moves); onClose() }}>Apply this plan</button>
-            <p className="footnote">Nothing changes until you tap Apply. Times assume the average speed on real roads (OpenStreetMap routing) and the time you spend at each place.</p>
+            <p className="footnote">Nothing changes until you tap Apply. Travel uses walking for short hops and a taxi or car (plus about 5 minutes to get one) for longer ones, on real roads from OpenStreetMap, plus the time you spend at each place.</p>
           </div>
         )}
       </div>

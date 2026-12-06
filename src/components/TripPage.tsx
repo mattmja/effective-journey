@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { HttpError, api, flushQueue, pendingCount, savedTrips, tripCache } from '../api'
 import { navigate } from '../App'
 import type { ChecklistItem, Expense, Payment, Place, Reservation, SearchResult, Traveler, TripMeta, TripPayload } from '../types'
 import BookingsPane from './BookingsPane'
 import ItineraryPane from './ItineraryPane'
-import MapView from './MapView'
 import MoneyPane from './MoneyPane'
 import TripMenu from './TripMenu'
 import { Icon, Segmented, useToast } from './ui'
+
+// The map library is the biggest part of the app, so it only loads when the map is first shown
+const MapView = lazy(() => import('./MapView'))
 
 type Tab = 'plan' | 'map' | 'money' | 'info'
 const TABS: { id: Tab; label: string; icon: () => React.ReactElement }[] = [
@@ -36,7 +38,9 @@ export default function TripPage({ token }: { token: string }) {
   const [tab, setTab] = useState<Tab>('plan')
   const [mapDay, setMapDay] = useState<number | 'all'>('all')
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [mapSeen, setMapSeen] = useState(() => window.matchMedia('(min-width: 1024px)').matches)
   const [menuOpen, setMenuOpen] = useState(false)
+  useEffect(() => { if (tab === 'map') setMapSeen(true) }, [tab])
   const inflight = useRef(0)
   const rev = useRef(0)
   const dragging = useRef(false)
@@ -200,7 +204,11 @@ export default function TripPage({ token }: { token: string }) {
       <div className="min-h-0 flex-1 lg:flex">
         <main id="main" className={`h-full overflow-y-auto overscroll-contain lg:block lg:w-[30rem] lg:shrink-0 lg:border-r lg:border-separator ${tab === 'map' ? 'hidden' : ''}`}>{left}</main>
         <div className={`h-full lg:block lg:flex-1 ${tab === 'map' ? '' : 'hidden'}`}>
-          <MapView places={places} visibleDay={mapDay} setVisibleDay={setMapDay} days={trip.days} selectedId={selectedId} onSelect={setSelectedId} active={tab === 'map'} />
+          {mapSeen && (
+            <Suspense fallback={<div className="p-6 text-secondary" role="status">Loading map…</div>}>
+              <MapView places={places} visibleDay={mapDay} setVisibleDay={setMapDay} days={trip.days} selectedId={selectedId} onSelect={setSelectedId} active={tab === 'map'} />
+            </Suspense>
+          )}
         </div>
       </div>
 
