@@ -56,6 +56,8 @@ npx wrangler d1 create trips          # copy the database_id into wrangler.jsonc
 npm run db:remote
 npm run deploy
 ```
+If `wrangler deploy` can't upload static assets (e.g. a CI token that only works through a proxy), use `npm run deploy:embed` instead: it bundles the built app into the Worker using `wrangler.embed.jsonc`.
+
 Then add your `.my.id` domain (Workers & Pages → pergiyuk → Settings → Domains). Don't rely on `*.workers.dev` from China. **Do not enable R2** (it needs a card on file); nothing here uses it.
 
 ## Free-tier budget

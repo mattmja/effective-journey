@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { RESOLVE_ALLOWED_HOSTS, unwrapConsent, validLatLng } from '../src/lib/links'
 import { validateExpense } from '../src/lib/expense'
+import { ASSETS } from './assets.gen'
 import type { ChecklistItem, Expense, Payment, Place, Reservation, SearchResult, Traveler, TripMeta } from '../src/types'
 
 type Env = { Bindings: { DB: D1Database } }
@@ -626,5 +627,17 @@ app.get('/api/matrix', async (c) => {
 })
 
 app.all('/api/*', (c) => c.json({ error: 'Not found' }, 404))
+
+// ---------- Embedded app (only populated by `npm run deploy:embed`) ----------
+const SECURITY = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'DENY', 'Permissions-Policy': 'geolocation=(self), camera=(), microphone=()' }
+app.get('*', (c) => {
+  let path = new URL(c.req.url).pathname
+  let a = ASSETS[path]
+  if (!a && !/\.[a-z0-9]+$/i.test(path)) (path = '/index.html', (a = ASSETS[path])) // single-page app fallback
+  if (!a) return c.text('Not found', 404)
+  const body = a.text ? a.body : Uint8Array.from(atob(a.body), (ch) => ch.charCodeAt(0))
+  const cache = path.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : path === '/sw.js' || path === '/index.html' ? 'no-cache' : 'public, max-age=3600'
+  return new Response(body, { headers: { 'Content-Type': a.type, 'Cache-Control': cache, ...SECURITY } })
+})
 
 export default app
