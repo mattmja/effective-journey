@@ -20,22 +20,30 @@ export const Icon = {
 }
 
 // ---------- Toasts (announced to screen readers) ----------
-const ToastCtx = createContext<(msg: string) => void>(() => {})
+export interface ToastAction { label: string; run: () => void }
+const ToastCtx = createContext<(msg: string, action?: ToastAction) => void>(() => {})
 export const useToast = () => useContext(ToastCtx)
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [msg, setMsg] = useState('')
+  const [action, setAction] = useState<ToastAction | undefined>()
   const timer = useRef<number>(0)
-  const show = useCallback((m: string) => {
+  const show = useCallback((m: string, a?: ToastAction) => {
     setMsg(m)
+    setAction(a)
     window.clearTimeout(timer.current)
-    timer.current = window.setTimeout(() => setMsg(''), 2600)
+    timer.current = window.setTimeout(() => setMsg(''), a ? 7000 : 2600)
   }, [])
   return (
     <ToastCtx.Provider value={show}>
       {children}
       <div role="status" aria-live="polite" className="pointer-events-none fixed inset-x-0 z-[80] flex justify-center px-4" style={{ bottom: 'calc(env(safe-area-inset-bottom) + 76px)' }}>
-        {msg && <div className="rounded-full bg-label px-4 py-2 text-sm font-medium text-bg shadow-lg">{msg}</div>}
+        {msg && (
+          <div className="pointer-events-auto flex items-center gap-3 rounded-full bg-label px-4 py-2 text-sm font-medium text-bg shadow-lg">
+            {msg}
+            {action && <button className="min-h-[44px] -my-2 font-bold underline" onClick={() => { window.clearTimeout(timer.current); setMsg(''); action.run() }}>{action.label}</button>}
+          </div>
+        )}
       </div>
     </ToastCtx.Provider>
   )

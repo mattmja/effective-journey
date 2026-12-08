@@ -50,7 +50,7 @@ async function loadTrip(db: D1Database, token: string): Promise<{ row: TripRow; 
 const touch = (db: D1Database, tripId: string) =>
   db.prepare('UPDATE trips SET rev = rev + 1, updated_at = ?2 WHERE id = ?1').bind(tripId, Date.now())
 
-const UA = 'pergiyuk/0.3 (personal trip planning app)'
+const UA = 'pergiyuk/0.4 (personal trip planning app)'
 // Cloudflare's free D1 allows 50 queries per request, so batches stay well below that.
 const LIMITS = { places: 400, expenses: 1500, reservations: 200, checklist: 500, moves: 40 }
 const clampDuration = (v: unknown) => Math.min(24 * 60, Math.max(5, Math.round(Number(v) || 60)))
@@ -526,6 +526,51 @@ app.get('/api/fx', async (c) => {
     return res
   } catch {
     return c.json({ error: `Couldn't get a ${from}→${to} rate. Enter one manually.` }, 502)
+  }
+})
+
+// ---------- Weather (Open-Meteo, free, no key) ----------
+app.get('/api/weather', async (c) => {
+  const lat = Number(c.req.query('lat')), lng = Number(c.req.query('lng'))
+  const start = c.req.query('start') || '', end = c.req.query('end') || ''
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || !isDate(start) || !isDate(end) || end < start) return c.json({ error: 'Bad request' }, 400)
+  const cache = (caches as unknown as { default: Cache }).default
+  const key = new Request(`https://cache.invalid/wx/${lat.toFixed(1)}/${lng.toFixed(1)}/${start}/${end}`)
+  const hit = await cache.match(key)
+  if (hit) return hit
+  try {
+    const u = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(2)}&longitude=${lng.toFixed(2)}&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&start_date=${start}&end_date=${end}`
+    const r = await fetch(u, { headers: { 'User-Agent': UA } })
+    if (!r.ok) throw new Error(String(r.status))
+    const d = (await r.json()) as { daily: { time: string[]; weather_code: number[]; temperature_2m_max: number[]; temperature_2m_min: number[]; precipitation_probability_max: (number | null)[] } }
+    const days = d.daily.time.map((date, i) => ({ date, code: d.daily.weather_code[i], tmax: Math.round(d.daily.temperature_2m_max[i]), tmin: Math.round(d.daily.temperature_2m_min[i]), rain: d.daily.precipitation_probability_max[i] }))
+    const res = new Response(JSON.stringify({ days }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600' } })
+    c.executionCtx.waitUntil(cache.put(key, res.clone()))
+    return res
+  } catch {
+    return c.json({ error: 'Weather unavailable' }, 502)
+  }
+})
+
+// ---------- Local-language place name (for the "show to driver" card) ----------
+app.get('/api/localname', async (c) => {
+  const lat = Number(c.req.query('lat')), lng = Number(c.req.query('lng'))
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return c.json({ error: 'Bad request' }, 400)
+  const cache = (caches as unknown as { default: Cache }).default
+  const key = new Request(`https://cache.invalid/ln/${lat.toFixed(4)}/${lng.toFixed(4)}`)
+  const hit = await cache.match(key)
+  if (hit) return hit
+  try {
+    const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&namedetails=1&accept-language=zh,id&lat=${lat.toFixed(6)}&lon=${lng.toFixed(6)}`, { headers: { 'User-Agent': UA } })
+    if (!r.ok) throw new Error(String(r.status))
+    const d = (await r.json()) as { name?: string; display_name?: string; namedetails?: Record<string, string> }
+    const nd = d.namedetails ?? {}
+    const out = { name: nd['name:zh'] || nd.name || d.name || '', address: d.display_name ?? '' }
+    const res = new Response(JSON.stringify(out), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=2592000' } })
+    c.executionCtx.waitUntil(cache.put(key, res.clone()))
+    return res
+  } catch {
+    return c.json({ error: 'Lookup unavailable' }, 502)
   }
 })
 

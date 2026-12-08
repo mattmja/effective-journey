@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { api, savedTrips } from '../api'
 import { navigate } from '../App'
 import type { ChecklistItem, Expense, Payment, Place, Reservation, Traveler, TripMeta } from '../types'
+import { buildIcs, itineraryText, printHtml } from '../lib/exporters'
+import { download, fileSafe, shareText } from '../lib/share'
 import { Icon, Sheet, useToast } from './ui'
 
 interface Props {
@@ -49,6 +51,25 @@ export default function TripMenu({ token, trip, places, travelers, expenses, pay
     onClose()
   }
 
+  async function shareItinerary() {
+    const r = await shareText(trip.title, itineraryText(trip, places, reservations))
+    if (r === 'copied') toast('Itinerary copied')
+    if (r === 'failed') toast("Couldn't share the itinerary")
+  }
+  function exportIcs() {
+    const ics = buildIcs(trip, places, reservations)
+    if (!ics) return toast('Set a start date first (Trip details)')
+    download(`${fileSafe(trip.title)}.ics`, 'text/calendar', ics)
+  }
+  function printPdf() {
+    const w = window.open('', '_blank')
+    if (!w) return toast('Allow pop-ups to print')
+    w.document.write(printHtml(trip, places, reservations))
+    w.document.close()
+    w.focus()
+    setTimeout(() => w.print(), 300)
+  }
+
   function exportJson() {
     const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), trip, places, travelers, expenses, payments, reservations, checklist }, null, 2)], { type: 'application/json' })
     const a = document.createElement('a')
@@ -92,6 +113,13 @@ export default function TripMenu({ token, trip, places, travelers, expenses, pay
             </div>
           </>
         )}
+
+        <h3 className="section-title">Export</h3>
+        <div className="card list overflow-hidden">
+          <button className="row-btn flex items-center gap-3 px-4 py-2" onClick={shareItinerary}><Icon.share /><span><span className="block font-medium">Share itinerary as text</span><span className="footnote">For WhatsApp, Telegram or notes</span></span></button>
+          <button className="row-btn flex items-center gap-3 px-4 py-2" onClick={exportIcs}><Icon.download /><span><span className="block font-medium">Add to calendar (.ics)</span><span className="footnote">Places with times and bookings</span></span></button>
+          <button className="row-btn flex items-center gap-3 px-4 py-2" onClick={printPdf}><Icon.download /><span><span className="block font-medium">Print or save as PDF</span></span></button>
+        </div>
 
         <h3 className="section-title">Data</h3>
         <div className="card list overflow-hidden">

@@ -13,6 +13,9 @@ import { bestMatrix, formatDistance, formatDuration, getLegs, suggest, type Legs
 import AddPlace from './AddPlace'
 import OptimizeSheet from './OptimizeSheet'
 import PlaceSheet from './PlaceSheet'
+import { api } from '../api'
+import { describeWeather, type DayWeather } from '../lib/weather'
+import { today as todayStr } from '../lib/id'
 import { Icon } from './ui'
 
 export const DAY_START = 9 * 60
@@ -61,12 +64,18 @@ function Row({ place, index, color, canEdit, selected, arrive, issue, onOpen }: 
   )
 }
 
-function Column({ id, title, subtitle, action, children }: { id: string; title: string; subtitle: string; action?: React.ReactNode; children: React.ReactNode }) {
+function WeatherChip({ w }: { w: DayWeather }) {
+  const d = describeWeather(w.code)
+  const text = `${d.label}, ${w.tmin} to ${w.tmax} degrees${w.rain !== null && w.rain >= 30 ? `, ${w.rain}% chance of rain` : ''}`
+  return <span className="footnote whitespace-nowrap" role="img" aria-label={text}>{d.icon} {w.tmin}–{w.tmax}°{w.rain !== null && w.rain >= 30 ? ` · 💧${w.rain}%` : ''}</span>
+}
+
+function Column({ id, title, subtitle, action, isToday, children }: { id: string; title: string; subtitle: string; action?: React.ReactNode; isToday?: boolean; children: React.ReactNode }) {
   const { setNodeRef, isOver } = useDroppable({ id })
   return (
-    <section aria-label={title} className="mb-1">
+    <section aria-label={title} className="mb-1" data-today={isToday ? 'true' : undefined}>
       <div className="mt-4 flex items-end justify-between px-4">
-        <h2 className="section-title !m-0 !p-0">{title} <span className="font-normal normal-case tracking-normal">· {subtitle}</span></h2>
+        <h2 className="section-title !m-0 !p-0">{title} <span className="font-normal normal-case tracking-normal">· {subtitle}</span>{isToday && <span className="ml-2 rounded-full bg-tint px-2 py-0.5 text-[0.6875rem] font-bold normal-case tracking-normal text-white">Today</span>}</h2>
         {action}
       </div>
       <div ref={setNodeRef} className={`card list mx-3 mt-1.5 min-h-[3rem] overflow-hidden ${isOver ? 'ring-2 ring-tint' : ''}`}>{children}</div>
@@ -171,6 +180,36 @@ export default function ItineraryPane({ token, trip, places, byId, canEdit, sele
     onDragCancel: ({ active }: { active: { id: string | number } }) => `Moving ${label(active.id)} was cancelled.`,
   }
 
+  // Weather for days in the next ~2 weeks (Open-Meteo), around the centre of the planned places
+  const [weather, setWeather] = useState<Map<number, DayWeather>>(new Map())
+  const centre = useMemo(() => {
+    const ps = places.filter((p) => p.day !== null)
+    const use = ps.length ? ps : places
+    return use.length ? { lat: use.reduce((a, p) => a + p.lat, 0) / use.length, lng: use.reduce((a, p) => a + p.lng, 0) / use.length } : null
+  }, [places.length]) // eslint-disable-line react-hooks/exhaustive-deps
+  const now = todayStr()
+  const dateOf = (day: number) => { const d = new Date(trip.startDate + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + day - 1); return d.toISOString().slice(0, 10) }
+  const todayDay = trip.startDate ? Array.from({ length: trip.days }, (_, i) => i + 1).find((d) => dateOf(d) === now) ?? null : null
+  useEffect(() => {
+    if (!trip.startDate || !centre || offline) return
+    const limit = new Date(); limit.setUTCDate(limit.getUTCDate() + 15)
+    const lim = limit.toISOString().slice(0, 10)
+    const first = dateOf(1) > now ? dateOf(1) : now
+    const last = dateOf(trip.days) < lim ? dateOf(trip.days) : lim
+    if (first > last) { setWeather(new Map()); return }
+    let dead = false
+    api.weather(centre.lat, centre.lng, first, last).then((r) => {
+      if (dead) return
+      const m = new Map<number, DayWeather>()
+      for (let d = 1; d <= trip.days; d++) { const w = r.days.find((x) => x.date === dateOf(d)); if (w) m.set(d, w) }
+      setWeather(m)
+    }).catch(() => {})
+    return () => { dead = true }
+  }, [trip.startDate, trip.days, centre?.lat, centre?.lng, offline]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (todayDay) document.querySelector('[data-today="true"]')?.scrollIntoView({ block: 'start' })
+  }, [todayDay])
+
   const dayKeys = Array.from({ length: trip.days }, (_, i) => `day-${i + 1}`)
   const near = places.length ? { lat: places[0].lat, lng: places[0].lng } : undefined
   const open = openId ? byId.get(openId) : undefined
@@ -188,7 +227,7 @@ export default function ItineraryPane({ token, trip, places, byId, canEdit, sele
           const day = keyToDay(key)
           const info = day !== null && !drag ? dayInfo(day, ids) : null
           return (
-            <Column key={key} id={key} title={day === null ? 'Ideas' : dayLabel(day, trip.startDate)} subtitle={`${ids.length} place${ids.length === 1 ? '' : 's'}`}>
+            <Column key={key} id={key} isToday={day !== null && day === todayDay} title={day === null ? 'Ideas' : dayLabel(day, trip.startDate)} subtitle={`${ids.length} place${ids.length === 1 ? '' : 's'}`} action={day !== null && weather.get(day) ? <WeatherChip w={weather.get(day)!} /> : undefined}>
               <SortableContext items={ids} strategy={verticalListSortingStrategy}>
                 {ids.map((id, i) => {
                   const p = byId.get(id)

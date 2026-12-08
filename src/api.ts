@@ -135,6 +135,8 @@ export const api = {
   saveChecklistItem: (token: string, i: ChecklistItem) => req<{ ok: boolean }>(`${t(token)}/checklist/${i.id}`, { method: 'PUT', body: j(i) }),
   deleteChecklistItem: (token: string, id: string) => req<{ ok: boolean }>(`${t(token)}/checklist/${id}`, { method: 'DELETE' }),
 
+  weather: (lat: number, lng: number, start: string, end: string) => req<{ days: import('./lib/weather').DayWeather[] }>(`/api/weather?lat=${lat.toFixed(2)}&lng=${lng.toFixed(2)}&start=${start}&end=${end}`),
+  localName: (lat: number, lng: number) => req<{ name: string; address: string }>(`/api/localname?lat=${lat.toFixed(6)}&lng=${lng.toFixed(6)}`),
   fx: (from: string, to: string, date: string) => req<{ rate: number; source: string; date: string }>(`/api/fx?from=${from}&to=${to}&date=${date}`),
   search: (q: string, near?: { lat: number; lng: number }) =>
     req<{ results: SearchResult[] }>(`/api/search?q=${encodeURIComponent(q)}${near ? `&lat=${near.lat}&lng=${near.lng}` : ''}`),

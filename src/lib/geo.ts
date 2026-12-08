@@ -98,3 +98,19 @@ export function googleMapsLink(p: { name: string; address: string; lat: number; 
   const query = [p.name, p.address].filter(Boolean).join(', ') || `${p.lat},${p.lng}`
   return { label: 'Google Maps', url: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}` }
 }
+
+/** Turn-by-turn directions: Google Maps outside mainland China, Amap inside. */
+export function directionsLink(p: { name: string; lat: number; lng: number }, mode: 'walk' | 'ride'): MapLink {
+  if (inMainlandChina(p.lat, p.lng)) {
+    const g = wgs84ToGcj02(p.lat, p.lng)
+    return { label: 'Directions in Amap', url: `https://uri.amap.com/navigation?to=${g.lng.toFixed(6)},${g.lat.toFixed(6)},${encodeURIComponent(p.name)}&mode=${mode === 'walk' ? 'walk' : 'car'}&coordinate=gaode&callnative=1` }
+  }
+  return { label: 'Directions in Google Maps', url: `https://www.google.com/maps/dir/?api=1&destination=${p.lat.toFixed(6)},${p.lng.toFixed(6)}&travelmode=${mode === 'walk' ? 'walking' : 'driving'}` }
+}
+
+/** The phrase "Please take me here" in the local language, for showing to a driver. */
+export function takeMeHerePhrase(lat: number, lng: number): { text: string; language: string } {
+  if (inMainlandChina(lat, lng) || (lat > 21.8 && lat < 25.4 && lng > 119.3 && lng < 122.1) || (lat > 22.1 && lat < 22.6 && lng > 113.8 && lng < 114.5)) return { text: '请带我去这里', language: 'Chinese' }
+  if (lat > -11.5 && lat < 6.5 && lng > 94.5 && lng < 141.5) return { text: 'Tolong antar saya ke sini', language: 'Indonesian' }
+  return { text: 'Please take me here', language: 'English' }
+}

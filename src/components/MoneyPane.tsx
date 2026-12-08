@@ -1,11 +1,41 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import { balances, expenseOwed, expenseTotal, paidBy, settleUp } from '../lib/expense'
 import { today, uid } from '../lib/id'
 import { COMMON_CURRENCIES, convertMinor, formatMoney, parseAmount, toInputText } from '../lib/money'
 import type { Expense, Payment, Traveler, TripMeta } from '../types'
 import ExpenseEditor, { CATEGORIES, categoryIcon, newExpense } from './ExpenseEditor'
-import { Icon, Sheet } from './ui'
+import { settleText } from '../lib/exporters'
+import { shareText } from '../lib/share'
+import { Icon, Sheet, useToast } from './ui'
+
+function Converter() {
+  const [from, setFrom] = useState('USD')
+  const [to, setTo] = useState('IDR')
+  const [amt, setAmt] = useState('10')
+  const [rate, setRate] = useState<{ rate: number; source: string; date: string } | null>(null)
+  const [err, setErr] = useState('')
+  useEffect(() => {
+    let dead = false
+    setErr('')
+    api.fx(from, to, today()).then((r) => !dead && setRate(r)).catch((e) => { if (!dead) { setRate(null); setErr((e as Error).message) } })
+    return () => { dead = true }
+  }, [from, to])
+  const n = Number(amt.replace(/,/g, ''))
+  const out = rate && Number.isFinite(n) ? n * rate.rate : null
+  const fmt = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: v < 1 ? 4 : 2 })
+  return (
+    <div className="card space-y-2 p-3">
+      <div className="flex gap-2">
+        <input className="input flex-1" inputMode="decimal" aria-label="Amount to convert" value={amt} onChange={(e) => setAmt(e.target.value)} />
+        <select className="input !w-24" aria-label="From currency" value={from} onChange={(e) => setFrom(e.target.value)}>{COMMON_CURRENCIES.map((c) => <option key={c}>{c}</option>)}</select>
+        <button className="btn-tint" aria-label="Swap currencies" onClick={() => { setFrom(to); setTo(from) }}>⇄</button>
+        <select className="input !w-24" aria-label="To currency" value={to} onChange={(e) => setTo(e.target.value)}>{COMMON_CURRENCIES.map((c) => <option key={c}>{c}</option>)}</select>
+      </div>
+      <p className="px-1" role="status">{out !== null ? <><b>{fmt(n)} {from} ≈ {fmt(out)} {to}</b> <span className="footnote">· {rate!.source}, {rate!.date}</span></> : err ? <span className="text-danger">{err}</span> : <span className="footnote">Getting the rate…</span>}</p>
+    </div>
+  )
+}
 
 interface Props {
   token: string
@@ -41,6 +71,7 @@ function PaymentSheet({ p, travelers, canEdit, onSave, onDelete, onClose }: { p:
 
 export default function MoneyPane({ token, trip, travelers, expenses, payments, act }: Props) {
   const canEdit = trip.canEdit
+  const toast = useToast()
   const [me, setMeState] = useState(localStorage.getItem(`me.${token}`) ?? '')
   const [editing, setEditing] = useState<{ expense: Expense; isNew: boolean } | null>(null)
   const [editingPayment, setEditingPayment] = useState<Payment | null>(null)
@@ -157,7 +188,13 @@ export default function MoneyPane({ token, trip, travelers, expenses, payments, 
         </div>
       )}
 
-      <h2 className="section-title">Balances</h2>
+      <h2 className="section-title">Currency converter</h2>
+      <Converter />
+
+      <div className="flex items-end justify-between">
+        <h2 className="section-title">Balances</h2>
+        {currencies.length > 0 && <button className="btn-plain mr-2 text-tint" onClick={async () => { const r = await shareText(trip.title, settleText(trip, travelers, expenses, payments)); if (r === 'copied') toast('Balances copied'); if (r === 'failed') toast("Couldn't share") }}><Icon.share /> Share</button>}
+      </div>
       {currencies.length === 0 && <p className="card p-4 text-center text-secondary">Add an expense to see who owes whom.</p>}
       {currencies.map((cur) => {
         const net = balances(expenses, payments, cur)

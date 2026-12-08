@@ -1,9 +1,30 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { Place } from '../types'
-import { googleMapsLink, openInMapsLink } from '../lib/geo'
+import { api } from '../api'
+import { directionsLink, googleMapsLink, openInMapsLink, takeMeHerePhrase } from '../lib/geo'
 import { parseHours, summarizeDay, weekdayIndex } from '../lib/hours'
 import { dayLabel } from '../lib/days'
 import { Icon, Sheet } from './ui'
+
+function DriverCard({ place, onClose }: { place: Place; onClose: () => void }) {
+  const [local, setLocal] = useState<string | null>(null)
+  const phrase = takeMeHerePhrase(place.lat, place.lng)
+  useEffect(() => {
+    api.localName(place.lat, place.lng).then((r) => setLocal(r.name || '')).catch(() => setLocal(''))
+  }, [place.lat, place.lng])
+  const link = openInMapsLink(place)
+  return (
+    <Sheet title="Show to driver" onClose={onClose} left={<button className="btn-plain" onClick={onClose}>Close</button>}>
+      <div className="space-y-4 p-6 text-center">
+        <p className="text-sm text-secondary">{phrase.language === 'English' ? 'Please take me here' : `${phrase.language}: please take me here`}</p>
+        <p lang={phrase.language === 'Chinese' ? 'zh' : phrase.language === 'Indonesian' ? 'id' : 'en'} className="text-3xl font-bold leading-snug">{phrase.text}</p>
+        <p lang="zh" className="break-words text-4xl font-bold leading-snug" aria-live="polite">{local === null ? '…' : local || place.name}</p>
+        {place.address && <p className="text-secondary">{place.address}</p>}
+        <a href={link.url} target="_blank" rel="noreferrer" className="btn-tint"><Icon.external /> {link.label}</a>
+      </div>
+    </Sheet>
+  )
+}
 
 interface Props {
   place: Place
@@ -24,6 +45,9 @@ export default function PlaceSheet({ place, days, startDate, canEdit, onSave, on
   const [notes, setNotes] = useState(place.notes)
   const link = openInMapsLink(place)
   const google = googleMapsLink(place)
+  const walk = directionsLink(place, 'walk')
+  const drive = directionsLink(place, 'ride')
+  const [driver, setDriver] = useState(false)
 
   const parsed = parseHours(hours)
   const dayIdx = place.day && startDate ? (weekdayIndex(startDate) + place.day - 1) % 7 : null
@@ -41,6 +65,7 @@ export default function PlaceSheet({ place, days, startDate, canEdit, onSave, on
   }
 
   return (
+    <>
     <Sheet title="Place" onClose={onClose} left={<button className="btn-plain" onClick={onClose}>{canEdit ? 'Cancel' : 'Close'}</button>} right={canEdit ? <button className="btn-plain font-semibold" onClick={done}>Done</button> : undefined}>
       <div className="space-y-4 p-4">
         <div className="card p-3">
@@ -50,6 +75,8 @@ export default function PlaceSheet({ place, days, startDate, canEdit, onSave, on
           <div className="mt-3 flex flex-wrap gap-2">
             <a href={link.url} target="_blank" rel="noreferrer" className="btn-tint"><Icon.external /> {link.label}</a>
             {link.label !== google.label && <a href={google.url} target="_blank" rel="noreferrer" className="btn-tint">Google Maps</a>}
+            <a href={drive.url} target="_blank" rel="noreferrer" className="btn-tint">{walk.label.includes('Amap') ? 'Directions (Amap)' : 'Directions'}</a>
+            <button className="btn-tint" onClick={() => setDriver(true)}>Show to driver</button>
           </div>
         </div>
 
@@ -97,5 +124,7 @@ export default function PlaceSheet({ place, days, startDate, canEdit, onSave, on
         {canEdit && <button className="btn-danger btn-block" onClick={() => { if (confirm(`Remove "${place.name}"?`)) { onRemove(); onClose() } }}>Remove place</button>}
       </div>
     </Sheet>
+    {driver && <DriverCard place={place} onClose={() => setDriver(false)} />}
+    </>
   )
 }

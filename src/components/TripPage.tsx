@@ -153,7 +153,16 @@ export default function TripPage({ token }: { token: string }) {
     )
   const patchPlace = (id: string, patch: Partial<Pick<Place, 'name' | 'notes' | 'time' | 'duration' | 'hours'>>) =>
     mutate(() => setPlaces((ps) => ps.map((p) => (p.id === id ? { ...p, ...patch } : p))), () => api.updatePlace(token, id, patch))
-  const removePlace = (id: string) => mutate(() => setPlaces((ps) => ps.filter((p) => p.id !== id)), () => api.deletePlace(token, id))
+  const removePlace = (id: string) => {
+    const gone = places.find((p) => p.id === id)
+    mutate(() => setPlaces((ps) => ps.filter((p) => p.id !== id)), () => api.deletePlace(token, id))
+    if (gone) {
+      toast(`Removed "${gone.name}"`, {
+        label: 'Undo',
+        run: () => mutate(() => setPlaces((ps) => [...ps, gone]), () => api.addPlace(token, { name: gone.name, address: gone.address, lat: gone.lat, lng: gone.lng, day: gone.day, time: gone.time, notes: gone.notes, duration: gone.duration, hours: gone.hours, osm: gone.osm ?? undefined } as never)),
+      })
+    }
+  }
   const movePlaces = (moves: { id: string; day: number | null; position: number }[]) =>
     mutate(() => setPlaces((ps) => ps.map((p) => { const m = moves.find((x) => x.id === p.id); return m ? { ...p, day: m.day, position: m.position } : p })), () => api.reorder(token, moves))
 
