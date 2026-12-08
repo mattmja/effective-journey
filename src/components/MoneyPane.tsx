@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
-import { balances, expenseOwed, expenseTotal, paidBy, settleUp } from '../lib/expense'
+import { balances, combinedNet, expenseOwed, expenseTotal, paidBy, settleUp, type Transfer } from '../lib/expense'
+import { useMe } from '../lib/useMe'
 import { today, uid } from '../lib/id'
 import { COMMON_CURRENCIES, convertMinor, formatMoney, parseAmount, toInputText } from '../lib/money'
 import type { Expense, Payment, Traveler, TripMeta } from '../types'
+import { Segmented } from './ui'
 import ExpenseEditor, { CATEGORIES, categoryIcon, newExpense } from './ExpenseEditor'
 import { settleText } from '../lib/exporters'
 import { shareText } from '../lib/share'
@@ -69,22 +71,83 @@ function PaymentSheet({ p, travelers, canEdit, onSave, onDelete, onClose }: { p:
   )
 }
 
+function BalanceCard({ title, cur, net, travelers, myId, canEdit, onPaid }: { title: string; cur: string; net: Record<string, number>; travelers: Traveler[]; myId: string; canEdit: boolean; onPaid: (t: Transfer, cur: string) => void }) {
+  const transfers = settleUp(net)
+  const name = (id: string) => travelers.find((t) => t.id === id)?.name ?? '?'
+  return (
+    <div className="card mb-2 p-3">
+      <h3 className="mb-1 font-semibold">{title}</h3>
+      {travelers.map((t) => {
+        const v = net[t.id] ?? 0
+        return (
+          <div key={t.id} className="flex justify-between py-0.5">
+            <span className={t.id === myId ? 'font-semibold' : ''}>{t.name}{t.id === myId && ' (you)'}</span>
+            <span className={`tabular-nums ${v > 0 ? 'text-success' : v < 0 ? 'text-danger' : 'text-secondary'}`}>{v === 0 ? 'settled' : `${v > 0 ? 'gets back ' : 'owes '}${formatMoney(Math.abs(v), cur)}`}</span>
+          </div>
+        )
+      })}
+      <div className="mt-2 border-t border-separator pt-2">
+        {transfers.length === 0 ? <p className="text-success">✓ All settled in {cur}</p> : (
+          <>
+            <p className="footnote mb-1">Suggested payments ({transfers.length})</p>
+            {transfers.map((tr, i) => (
+              <div key={i} className={`flex items-center gap-2 rounded-lg px-2 ${tr.from === myId || tr.to === myId ? 'bg-fill' : ''}`}>
+                <span className="flex-1 py-1"><b>{name(tr.from)}</b> pays <b>{name(tr.to)}</b> <span className="tabular-nums">{formatMoney(tr.amount, cur)}</span></span>
+                {canEdit && <button className="btn-tint" aria-label={`Mark ${name(tr.from)} paying ${name(tr.to)} ${formatMoney(tr.amount, cur)} as paid`} onClick={() => onPaid(tr, cur)}>Paid</button>}
+              </div>
+            ))}
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export default function MoneyPane({ token, trip, travelers, expenses, payments, act }: Props) {
   const canEdit = trip.canEdit
   const toast = useToast()
-  const [me, setMeState] = useState(localStorage.getItem(`me.${token}`) ?? '')
+  const [myId, setMe] = useMe(token, travelers)
   const [editing, setEditing] = useState<{ expense: Expense; isNew: boolean } | null>(null)
   const [editingPayment, setEditingPayment] = useState<Payment | null>(null)
   const [newName, setNewName] = useState('')
   const [showPeople, setShowPeople] = useState(false)
   const name = (id: string) => travelers.find((t) => t.id === id)?.name ?? '?'
-  const setMe = (id: string) => (localStorage.setItem(`me.${token}`, id), setMeState(id))
   const peopleOpen = showPeople || travelers.length < 2
-  const myId = travelers.some((t) => t.id === me) ? me : ''
 
   const currencies = useMemo(() => [...new Set([...expenses.map((e) => e.currency), ...payments.map((p) => p.currency)])], [expenses, payments])
   const lastCurrency = expenses.at(-1)?.currency
   const home = trip.homeCurrency
+
+  // Settle everything in one currency (one payment per person) instead of per currency
+  const [settleMode, setSettleMode] = useState<'each' | 'one'>(() => (localStorage.getItem(`settle.${token}`) as 'each' | 'one') || 'each')
+  const [target, setTarget] = useState(() => localStorage.getItem(`settleIn.${token}`) || home || lastCurrency || 'IDR')
+  const [fx, setFx] = useState<Record<string, number | null>>({})
+  const oneMode = settleMode === 'one' && currencies.length > 1
+  useEffect(() => {
+    if (!oneMode) return
+    for (const cur of currencies) {
+      if (cur === target || `${cur}>${target}` in fx) continue
+      setFx((f) => ({ ...f, [`${cur}>${target}`]: null }))
+      api.fx(cur, target, today()).then((r) => setFx((f) => ({ ...f, [`${cur}>${target}`]: r.rate }))).catch(() => {})
+    }
+  }, [oneMode, target, currencies.join()]) // eslint-disable-line react-hooks/exhaustive-deps
+  const combined = useMemo(() => (oneMode ? combinedNet(expenses, payments, target, (cur, stored) => (target === home && stored ? stored : fx[`${cur}>${target}`] ?? null)) : null), [oneMode, expenses, payments, target, home, fx])
+  const markPaid = (tr: Transfer, cur: string) => act(() => api.savePayment(token, { id: uid(), fromId: tr.from, toId: tr.to, amount: tr.amount, currency: cur, date: today(), rate: cur === home ? 1 : expenses.findLast((e) => e.currency === cur)?.rate ?? null }))
+
+  // Quick add: "I paid X for everyone, split equally"
+  const [qa, setQa] = useState({ title: '', amount: '', currency: '' })
+  const qaCurrency = qa.currency || lastCurrency || home || 'IDR'
+  const qaAmount = parseAmount(qa.amount, qaCurrency)
+  async function quickAdd() {
+    if (!qaAmount || qaAmount <= 0) return
+    const payer = myId || travelers[0].id
+    const e: Expense = { ...newExpense(travelers, { payerId: payer, currency: qaCurrency, date: today() }), title: qa.title.trim() || 'Quick expense', category: 'other' }
+    e.items = [{ id: uid(), name: e.title, amount: qaAmount, mode: 'equal', shares: Object.fromEntries(travelers.map((t) => [t.id, 1])) }]
+    setQa({ title: '', amount: '', currency: qaCurrency })
+    if (home) e.rate = qaCurrency === home ? 1 : await api.fx(qaCurrency, home, e.date).then((r) => r.rate).catch(() => null)
+    act(() => api.saveExpense(token, e))
+    toast(`Added ${formatMoney(qaAmount, qaCurrency)}`)
+  }
 
   async function addTraveler() {
     const n = newName.trim()
@@ -193,44 +256,33 @@ export default function MoneyPane({ token, trip, travelers, expenses, payments, 
 
       <div className="flex items-end justify-between">
         <h2 className="section-title">Balances</h2>
-        {currencies.length > 0 && <button className="btn-plain mr-2 text-tint" onClick={async () => { const r = await shareText(trip.title, settleText(trip, travelers, expenses, payments)); if (r === 'copied') toast('Balances copied'); if (r === 'failed') toast("Couldn't share") }}><Icon.share /> Share</button>}
+        {currencies.length > 0 && <button className="btn-plain mr-2 text-tint" onClick={async () => { const text = oneMode && combined ? [`*${trip.title}: settle up in ${target}*`, '', ...settleUp(combined.net).map((t) => `• ${name(t.from)} pays ${name(t.to)} ${formatMoney(t.amount, target)}`)].join('\n') : settleText(trip, travelers, expenses, payments); const r = await shareText(trip.title, text); if (r === 'copied') toast('Balances copied'); if (r === 'failed') toast("Couldn't share") }}><Icon.share /> Share</button>}
       </div>
       {currencies.length === 0 && <p className="card p-4 text-center text-secondary">Add an expense to see who owes whom.</p>}
-      {currencies.map((cur) => {
-        const net = balances(expenses, payments, cur)
-        const transfers = settleUp(net)
-        return (
-          <div key={cur} className="card mb-2 p-3">
-            <h3 className="mb-1 font-semibold">{cur}</h3>
-            {travelers.map((t) => {
-              const v = net[t.id] ?? 0
-              return (
-                <div key={t.id} className="flex justify-between py-0.5">
-                  <span className={t.id === myId ? 'font-semibold' : ''}>{t.name}{t.id === myId && ' (you)'}</span>
-                  <span className={`tabular-nums ${v > 0 ? 'text-success' : v < 0 ? 'text-danger' : 'text-secondary'}`}>{v === 0 ? 'settled' : `${v > 0 ? 'gets back ' : 'owes '}${formatMoney(Math.abs(v), cur)}`}</span>
-                </div>
-              )
-            })}
-            <div className="mt-2 border-t border-separator pt-2">
-              {transfers.length === 0 ? <p className="text-success">✓ All settled in {cur}</p> : (
-                <>
-                  <p className="footnote mb-1">Suggested payments ({transfers.length})</p>
-                  {transfers.map((tr, i) => (
-                    <div key={i} className={`flex items-center gap-2 rounded-lg px-2 ${tr.from === myId || tr.to === myId ? 'bg-fill' : ''}`}>
-                      <span className="flex-1 py-1"><b>{name(tr.from)}</b> pays <b>{name(tr.to)}</b> <span className="tabular-nums">{formatMoney(tr.amount, cur)}</span></span>
-                      {canEdit && <button className="btn-tint" aria-label={`Mark ${name(tr.from)} paying ${name(tr.to)} ${formatMoney(tr.amount, cur)} as paid`} onClick={() => act(() => api.savePayment(token, { id: uid(), fromId: tr.from, toId: tr.to, amount: tr.amount, currency: cur, date: today(), rate: expenses.findLast((e) => e.currency === cur)?.rate ?? null }))}>Paid</button>}
-                    </div>
-                  ))}
-                </>
-              )}
+      {currencies.length > 1 && (
+        <div className="space-y-2">
+          <Segmented label="How to settle" value={settleMode} onChange={(v) => { setSettleMode(v); localStorage.setItem(`settle.${token}`, v) }} options={[{ value: 'each', label: 'Each currency' }, { value: 'one', label: 'All in one currency' }]} />
+          {oneMode && (
+            <div className="card flex items-center gap-2 p-2 pl-4">
+              <label htmlFor="settle-in" className="flex-1">Settle everything in</label>
+              <select id="settle-in" className="input !w-28" value={target} onChange={(e) => { setTarget(e.target.value); localStorage.setItem(`settleIn.${token}`, e.target.value) }}>
+                {[...new Set([...currencies, ...(home ? [home] : []), ...COMMON_CURRENCIES])].map((c) => <option key={c}>{c}</option>)}
+              </select>
             </div>
-          </div>
-        )
-      })}
+          )}
+        </div>
+      )}
+      {oneMode && combined && (
+        <>
+          <BalanceCard title={`All currencies in ${target}`} cur={target} net={combined.net} travelers={travelers} myId={myId} canEdit={canEdit} onPaid={markPaid} />
+          <p className="footnote px-2">{target === home ? "Uses each expense's own rate where it has one, otherwise today's rate." : "Uses today's exchange rates."} Payments marked here are recorded in {target}.{combined.missing ? ` ${combined.missing} amount(s) are left out until a rate is available.` : ''}</p>
+        </>
+      )}
+      {!oneMode && currencies.map((cur) => <BalanceCard key={cur} title={cur} cur={cur} net={balances(expenses, payments, cur)} travelers={travelers} myId={myId} canEdit={canEdit} onPaid={markPaid} />)}
       {home && homeSummary && currencies.length > 0 && (
         <div className="card p-3">
           <h3 className="font-semibold">≈ in {home}</h3>
-          <p className="footnote mb-1">Using each expense's rate on its date. Informational: settle each currency separately.</p>
+          <p className="footnote mb-1">Using each expense's rate on its date. For information only.</p>
           <div className="flex justify-between"><span>Trip total</span><span className="tabular-nums">{formatMoney(homeSummary.total, home)}</span></div>
           {travelers.map((t) => <div key={t.id} className="flex justify-between text-secondary"><span>{t.name} net</span><span className="tabular-nums">{formatMoney(homeSummary.net[t.id] ?? 0, home, { sign: true })}</span></div>)}
           {homeSummary.missing > 0 && <p className="mt-1 text-sm text-warn">{homeSummary.missing} amount(s) have no exchange rate yet and are left out. Open them and tap Refresh.</p>}
@@ -255,8 +307,24 @@ export default function MoneyPane({ token, trip, travelers, expenses, payments, 
 
       <div className="flex items-end justify-between">
         <h2 className="section-title">Expenses</h2>
-        {canEdit && <button className="btn" onClick={addExpense}><Icon.plus /> Add</button>}
+        {canEdit && <button className="btn" onClick={addExpense} aria-label="Add expense"><Icon.plus /> Add</button>}
       </div>
+      {canEdit && (
+        <form className="card space-y-2 p-3" onSubmit={(e) => { e.preventDefault(); quickAdd() }} aria-label="Quick add">
+          <div className="flex items-center justify-between"><span className="font-semibold">Quick add</span><span className="footnote">{myId ? 'You' : name(travelers[0].id)} paid, split equally between all {travelers.length}</span></div>
+          <div className="flex gap-2">
+            <label htmlFor="qa-t" className="sr-only">What for</label>
+            <input id="qa-t" className="input min-w-0 flex-1" placeholder="What for? (snacks, parking…)" value={qa.title} maxLength={200} onChange={(e) => setQa({ ...qa, title: e.target.value })} />
+          </div>
+          <div className="flex gap-2">
+            <label htmlFor="qa-a" className="sr-only">Amount</label>
+            <input id="qa-a" className="input min-w-0 flex-1 text-right tabular-nums" inputMode="decimal" placeholder="Amount" value={qa.amount} onChange={(e) => setQa({ ...qa, amount: e.target.value })} />
+            <label htmlFor="qa-c" className="sr-only">Currency</label>
+            <select id="qa-c" className="input !w-24" value={qaCurrency} onChange={(e) => setQa({ ...qa, currency: e.target.value })}>{[...new Set([qaCurrency, ...currencies, ...COMMON_CURRENCIES])].map((c) => <option key={c}>{c}</option>)}</select>
+            <button className="btn" disabled={!qaAmount || qaAmount <= 0}>Add</button>
+          </div>
+        </form>
+      )}
       {expenses.length === 0 && <p className="card p-4 text-center text-secondary">No expenses yet.</p>}
       {byDate.map(([date, list]) => (
         <div key={date}>

@@ -9,18 +9,38 @@ export function outOfChinaRect(lat: number, lng: number): boolean {
   return lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271
 }
 
-/** Mainland China only (excludes Hong Kong, Macau, Taiwan, which use WGS-84). */
+type Poly = [number, number][] // [lng, lat]
+function inPolygon(lat: number, lng: number, poly: Poly): boolean {
+  let inside = false
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j]
+    if (yi > lat !== yj > lat && lng < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside
+  }
+  return inside
+}
+// Rough outlines of neighbours that the simple rectangle would count as China
+const NORTH_VIETNAM: Poly = [[102.1, 21.0], [102.1, 22.45], [102.6, 22.7], [103.5, 22.65], [104.0, 22.55], [104.4, 22.75], [104.8, 22.9], [105.4, 23.3], [105.9, 22.95], [106.7, 22.85], [106.6, 22.35], [107.3, 21.75], [108.1, 21.5], [108.1, 21.0]]
+const MONGOLIA: Poly = [[87.8, 49.2], [92, 50.7], [98, 51.9], [102, 51.6], [107, 50.3], [110, 49.3], [114.5, 50.2], [116.6, 49.85], [117.8, 49.5], [119.0, 48.0], [119.9, 46.7], [117.4, 46.6], [114.0, 45.4], [111.9, 43.7], [110.0, 42.6], [105.0, 41.6], [100.0, 42.6], [96.4, 42.7], [95.3, 44.2], [93.5, 45.0], [90.9, 45.3], [90.7, 46.6], [90.0, 47.8], [88.7, 48.5]]
+
+/** Mainland China only (excludes Hong Kong, Macau, Taiwan, which use WGS-84). Approximate near borders. */
 export function inMainlandChina(lat: number, lng: number): boolean {
   if (outOfChinaRect(lat, lng)) return false
   const inBox = (a: number, b: number, c: number, d: number) => lat >= a && lat <= b && lng >= c && lng <= d
   if (inBox(21.8, 25.4, 119.3, 122.1)) return false // Taiwan
-  if (inBox(22.1, 22.6, 113.8, 114.5)) return false // Hong Kong
+  if (inBox(22.15, 22.51, 113.83, 114.45)) return false // Hong Kong (Shenzhen starts at about 22.52)
   if (inBox(22.1, 22.22, 113.52, 113.6)) return false // Macau
-  // Rough exclusion of neighbours that fall inside the rectangle
-  if (lat < 18 && lng > 108) return false // South China Sea / Philippines edge
+  // South of about 21°N only Hainan and the Leizhou peninsula are China (SE Asia, the Philippines are not)
+  if (lat < 21.1 && !inBox(18.1, 20.2, 108.5, 111.3) && !inBox(20.2, 21.5, 109.5, 111.1)) return false
+  if (inPolygon(lat, lng, NORTH_VIETNAM)) return false
+  if (inPolygon(lat, lng, MONGOLIA)) return false
   if (lng > 123.5 && lat < 40) return false // Japan / Korea side
   if (lng > 129.5 && lat > 40) return false // Russia / Korea north
-  if (lng < 97.3 && lat < 28) return false // Myanmar / India
+  if (lng < 97.3 && lat < 28) return false // Myanmar / India / Nepal / Bhutan
+  if (lng < 98.5 && lat < 24) return false // Myanmar (Shan state)
+  if (lng < 73.6) return false // Central Asia
+  if (lng < 80.5 && lat > 42) return false // Kazakhstan / Kyrgyzstan
+  if (lng < 79 && lat < 36) return false // Pakistan / India (Kashmir)
+  if (lat > 49.5 && lng < 118) return false // Russia (Siberia)
   return true
 }
 

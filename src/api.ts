@@ -1,4 +1,4 @@
-import type { ChecklistItem, Expense, Payment, Place, Reservation, SearchResult, Traveler, TripPayload } from './types'
+import type { ActivityEntry, NearbyResult, TripMeta, Version, ChecklistItem, Expense, Payment, Place, Reservation, SearchResult, Traveler, TripPayload } from './types'
 
 // ---------- Offline write queue ----------
 // Writes that fail because there is no connection are stored and replayed in order once we're back
@@ -8,6 +8,7 @@ interface Queued {
   path: string
   method: string
   body?: string
+  who?: string
 }
 const QKEY = 'queue.v1'
 const readQueue = (): Queued[] => {
@@ -29,18 +30,28 @@ export class HttpError extends Error {
   }
 }
 
-async function send(path: string, method: string, body?: string): Promise<Response> {
-  return fetch(path, { method, body, headers: body ? { 'Content-Type': 'application/json' } : undefined })
+/** Which traveler this device is, per trip (chosen in Money or when liking a place). */
+export const me = {
+  get: (token: string) => localStorage.getItem(`me.${token}`) ?? '',
+  set: (token: string, id: string) => { localStorage.setItem(`me.${token}`, id); window.dispatchEvent(new Event('me-changed')) },
+}
+const whoFor = (path: string) => { const m = path.match(/^\/api\/trips\/([a-z0-9]+)/); return m ? me.get(m[1]) : '' }
+
+async function send(path: string, method: string, body?: string, who?: string): Promise<Response> {
+  const headers: Record<string, string> = {}
+  if (body) headers['Content-Type'] = 'application/json'
+  if (who) headers['X-Traveler'] = who
+  return fetch(path, { method, body, headers })
 }
 
 async function req<T>(path: string, init: { method?: string; body?: string } = {}): Promise<T> {
   const method = init.method ?? 'GET'
   let res: Response
   try {
-    res = await send(path, method, init.body)
+    res = await send(path, method, init.body, method === 'GET' ? undefined : whoFor(path))
   } catch {
     if (method === 'GET') throw new Error('You appear to be offline')
-    writeQueue([...readQueue(), { qid: Math.random().toString(36).slice(2), path, method, body: init.body }])
+    writeQueue([...readQueue(), { qid: Math.random().toString(36).slice(2), path, method, body: init.body, who: whoFor(path) }])
     return { queued: true } as T
   }
   const data = await res.json().catch(() => ({}))
@@ -62,7 +73,7 @@ export async function flushQueue(): Promise<{ applied: number; rejected: number 
       const item = q[0]
       let res: Response
       try {
-        res = await send(item.path, item.method, item.body)
+        res = await send(item.path, item.method, item.body, item.who)
       } catch {
         break // still offline
       }
@@ -104,7 +115,7 @@ export const api = {
   getTrip: (token: string, since?: number) =>
     req<TripPayload | { unchanged: true; rev: number }>(`${t(token)}${since ? `?since=${since}` : ''}`),
   getShare: (token: string) => req<{ viewToken: string }>(`${t(token)}/share`),
-  updateTrip: (token: string, b: { title?: string; startDate?: string | null; days?: number; homeCurrency?: string | null }) =>
+  updateTrip: (token: string, b: { title?: string; startDate?: string | null; days?: number; homeCurrency?: string | null; dayMeta?: TripMeta['dayMeta'] }) =>
     req<{ ok: boolean }>(t(token), { method: 'PATCH', body: j(b) }),
   deleteTrip: (token: string) => req<{ ok: boolean }>(t(token), { method: 'DELETE' }),
 
@@ -115,8 +126,8 @@ export const api = {
   deletePlace: (token: string, id: string) => req<{ ok: boolean }>(`${t(token)}/places/${id}`, { method: 'DELETE' }),
   /** Moves are sent in chunks: the free D1 tier allows only 50 queries per request. */
   async reorder(token: string, moves: { id: string; day: number | null; position: number }[]) {
-    for (let i = 0; i < moves.length; i += 40) {
-      await req<{ ok: boolean }>(`${t(token)}/reorder`, { method: 'POST', body: j({ moves: moves.slice(i, i + 40) }) })
+    for (let i = 0; i < moves.length; i += 25) {
+      await req<{ ok: boolean }>(`${t(token)}/reorder`, { method: 'POST', body: j({ moves: moves.slice(i, i + 25) }) })
     }
     return { ok: true }
   },
@@ -135,6 +146,11 @@ export const api = {
   saveChecklistItem: (token: string, i: ChecklistItem) => req<{ ok: boolean }>(`${t(token)}/checklist/${i.id}`, { method: 'PUT', body: j(i) }),
   deleteChecklistItem: (token: string, id: string) => req<{ ok: boolean }>(`${t(token)}/checklist/${id}`, { method: 'DELETE' }),
 
+  activity: (token: string) => req<{ activity: ActivityEntry[]; versions: Version[] }>(`${t(token)}/activity`),
+  restore: (token: string, id: number) => req<{ ok: boolean }>(`${t(token)}/restore/${id}`, { method: 'POST' }),
+  vote: (token: string, placeId: string, travelerId: string, on: boolean) =>
+    req<{ ok: boolean }>(`${t(token)}/places/${placeId}/votes/${travelerId}`, { method: on ? 'PUT' : 'DELETE' }),
+  nearby: (lat: number, lng: number, kind: string) => req<{ results: NearbyResult[] }>(`/api/nearby?lat=${lat.toFixed(5)}&lng=${lng.toFixed(5)}&kind=${kind}`),
   weather: (lat: number, lng: number, start: string, end: string) => req<{ days: import('./lib/weather').DayWeather[] }>(`/api/weather?lat=${lat.toFixed(2)}&lng=${lng.toFixed(2)}&start=${start}&end=${end}`),
   localName: (lat: number, lng: number) => req<{ name: string; address: string }>(`/api/localname?lat=${lat.toFixed(6)}&lng=${lng.toFixed(6)}`),
   fx: (from: string, to: string, date: string) => req<{ rate: number; source: string; date: string }>(`/api/fx?from=${from}&to=${to}&date=${date}`),

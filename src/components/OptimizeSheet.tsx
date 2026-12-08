@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import type { Place, TripMeta } from '../types'
 import { dayLabel } from '../lib/days'
 import { fromMinutes, parseHours, toMinutes, weekdayIndex } from '../lib/hours'
-import { clusterPlaces, optimizeOrder, timeline, type Stop, type Visit } from '../lib/optimize'
+import { clusterPlaces, optimizeOrder, timeline, withReturn, type Stop, type Visit } from '../lib/optimize'
 import { bestMatrix, formatDuration, getLegs, type Matrix } from '../lib/route'
 import { Segmented, Sheet, Spinner } from './ui'
 
@@ -19,7 +19,7 @@ interface Result {
   note: string
 }
 
-export default function OptimizeSheet({ trip, places, onApply, onClose }: { trip: TripMeta; places: Place[]; onApply: (m: Move[]) => void; onClose: () => void }) {
+export default function OptimizeSheet({ trip, places, baseOf, onApply, onClose }: { trip: TripMeta; places: Place[]; baseOf: (day: number) => Place | null; onApply: (m: Move[]) => void; onClose: () => void }) {
   const [mode, setMode] = useState<Mode>('day')
   const days = Array.from({ length: trip.days }, (_, i) => i + 1)
   const byDay = useMemo(() => {
@@ -27,7 +27,9 @@ export default function OptimizeSheet({ trip, places, onApply, onClose }: { trip
     for (const p of [...places].sort((a, b) => a.position - b.position)) m.set(p.day, [...(m.get(p.day) ?? []), p])
     return m
   }, [places])
-  const ideas = byDay.get(null) ?? []
+  // Hotels are where days start and end, so they are never scheduled as stops themselves
+  const hotelIds = new Set(days.map(baseOf).filter(Boolean).map((p) => p!.id))
+  const ideas = (byDay.get(null) ?? []).filter((p) => !hotelIds.has(p.id))
   const firstBusy = days.find((d) => (byDay.get(d)?.length ?? 0) > 1) ?? 1
 
   const [day, setDay] = useState(firstBusy)
@@ -42,16 +44,36 @@ export default function OptimizeSheet({ trip, places, onApply, onClose }: { trip
   const [err, setErr] = useState('')
   const weekdayOf = (d: number) => (trip.startDate ? (weekdayIndex(trip.startDate) + d - 1) % 7 : null)
 
-  async function orderGroup(group: Place[], d: number, keepFirst: boolean, M?: Matrix) {
+  async function orderGroup(members: Place[], d: number, keepFirst: boolean, M?: Matrix) {
+    const b = baseOf(d)
+    const hotel = b && !members.some((p) => p.id === b.id) ? b : null
+    // With a hotel: [hotel, ...places, hotel again], start and end fixed
+    const group = hotel ? [hotel, ...members] : members
     const stops = group.map(toStop)
     const m = M ?? bestMatrix(await getLegs(group))
-    const order = optimizeOrder(stops, m.durations, { fixedStart: keepFirst, startMin: toMinutes(start), weekday: weekdayOf(d) })
-    const tl = timeline(order, stops, m.durations, toMinutes(start), weekdayOf(d))
-    const current = timeline(group.map((_, i) => i), stops, m.durations, toMinutes(start), weekdayOf(d))
+    let durations = m.durations
+    if (hotel) {
+      stops[0] = { ...stops[0], duration: 0, time: null, hours: null }
+      stops.push({ ...stops[0] })
+      durations = withReturn(durations, 0)
+    }
+    const opts = { fixedStart: hotel ? true : keepFirst, fixedEnd: !!hotel, startMin: toMinutes(start), weekday: weekdayOf(d) }
+    const full = optimizeOrder(stops, durations, opts)
+    const fullTl = timeline(full, stops, durations, opts.startMin, opts.weekday)
+    const fullCurrent = timeline(stops.map((_, i) => i), stops, durations, opts.startMin, opts.weekday)
+    // Report in terms of `members` (drop the hotel ends; their travel is still counted in the totals)
+    const off = hotel ? 1 : 0
+    const isMember = (v: Visit) => v.idx >= off && v.idx < off + members.length
+    const shift = (v: Visit) => ({ ...v, idx: v.idx - off })
+    const order = full.filter((i) => i >= off && i < off + members.length).map((i) => i - off)
+    const tl = fullTl.filter(isMember).map(shift)
+    const current = fullCurrent.filter(isMember)
     const sum = (t: Visit[], f: (v: Visit) => number) => t.reduce((a, v) => a + f(v), 0)
+    const back = hotel ? fullTl[fullTl.length - 1] : null
     return {
-      order, tl, stops, m,
-      travelBefore: sum(current, (v) => v.travel), travelAfter: sum(tl, (v) => v.travel),
+      order, tl, stops, m, hotel, back,
+      travelTotal: sum(fullTl, (v) => v.travel),
+      travelBefore: sum(fullCurrent, (v) => v.travel), travelAfter: sum(fullTl, (v) => v.travel),
       issuesBefore: current.filter((v) => v.issue).length, issuesAfter: tl.filter((v) => v.issue).length,
     }
   }
@@ -63,11 +85,11 @@ export default function OptimizeSheet({ trip, places, onApply, onClose }: { trip
       if (group.length < 2) throw new Error('Pick a day with at least two places.')
       if (group.length > 25) throw new Error('Too many places in one day (max 25).')
       const r = await orderGroup(group, day, fixedStart)
-      const travel = r.tl.reduce((a, v) => a + v.travel, 0)
+      const travel = r.travelTotal
       setResult({
         title: dayLabel(day, trip.startDate),
         moves: r.order.map((gi, position) => ({ id: group[gi].id, day, position })),
-        groups: [{ day, travelMin: travel, names: r.tl.map((v) => ({ name: group[v.idx].name, arrive: v.arrive, issue: v.issue })) }],
+        groups: [{ day, travelMin: travel, names: [...(r.hotel ? [{ name: `🏨 Leave ${r.hotel.name}` }] : []), ...r.tl.map((v) => ({ name: group[v.idx].name, arrive: v.arrive, issue: v.issue })), ...(r.hotel && r.back ? [{ name: `🏨 Back at ${r.hotel.name}`, arrive: r.back.arrive }] : [])] }],
         note: [
           r.travelAfter + 60 < r.travelBefore ? `Saves about ${formatDuration((r.travelBefore - r.travelAfter) * 60)} of travel.` : 'Travel time is already about as short as it gets.',
           r.issuesBefore > r.issuesAfter ? `Fixes ${r.issuesBefore - r.issuesAfter} timing problem${r.issuesBefore - r.issuesAfter === 1 ? '' : 's'} (closed or too late).` : '',
@@ -97,8 +119,8 @@ export default function OptimizeSheet({ trip, places, onApply, onClose }: { trip
         if (tidy && members.length > 1) {
           const r = await orderGroup(members, d, false)
           ordered = r.order.map((gi) => members[gi])
-          tlNames = r.tl.map((v) => ({ name: members[v.idx].name, arrive: v.arrive, issue: v.issue }))
-          travel = r.tl.reduce((a, v) => a + v.travel, 0)
+          tlNames = [...r.tl.map((v) => ({ name: members[v.idx].name, arrive: v.arrive, issue: v.issue })), ...(r.hotel && r.back ? [{ name: `🏨 Back at ${r.hotel.name}`, arrive: r.back.arrive }] : [])]
+          travel = r.travelTotal
         }
         ordered.forEach((p, k) => moves.push({ id: p.id, day: d, position: existing.length + k }))
         out.push({ day: d, names: tlNames, travelMin: travel })
@@ -131,10 +153,14 @@ export default function OptimizeSheet({ trip, places, onApply, onClose }: { trip
                 <input id="os" type="time" className="input" value={start} onChange={(e) => setStart(e.target.value || '09:00')} />
               </div>
             </div>
-            <label className="flex min-h-[44px] items-center gap-3">
-              <input type="checkbox" className="h-6 w-6 accent-[var(--tint)]" checked={fixedStart} onChange={(e) => setFixedStart(e.target.checked)} />
-              <span>Keep the first stop first<span className="footnote block">For example your hotel</span></span>
-            </label>
+            {baseOf(day) ? (
+              <p className="footnote">🏨 Starts and ends at {baseOf(day)!.name}.</p>
+            ) : (
+              <label className="flex min-h-[44px] items-center gap-3">
+                <input type="checkbox" className="h-6 w-6 accent-[var(--tint)]" checked={fixedStart} onChange={(e) => setFixedStart(e.target.checked)} />
+                <span>Keep the first stop first<span className="footnote block">Tip: set where you stay on the day instead, to plan a loop from your hotel</span></span>
+              </label>
+            )}
             <button className="btn btn-block" disabled={busy} onClick={runDay}>{busy ? <Spinner /> : 'Find best order'}</button>
           </div>
         ) : (

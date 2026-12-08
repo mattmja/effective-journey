@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import { RESOLVE_ALLOWED_HOSTS, unwrapConsent, validLatLng } from '../src/lib/links'
 import { validateExpense } from '../src/lib/expense'
-import type { ChecklistItem, Expense, Payment, Place, Reservation, SearchResult, Traveler, TripMeta } from '../src/types'
+import type { Vote, ChecklistItem, Expense, Payment, Place, Reservation, SearchResult, Traveler, TripMeta } from '../src/types'
 
 type Env = { Bindings: { DB: D1Database; ASSETS_KV?: KVNamespace } }
 const app = new Hono<Env>()
@@ -37,11 +37,12 @@ interface TripRow {
   days: number
   rev: number
   home_currency: string | null
+  day_meta: string
 }
 
 async function loadTrip(db: D1Database, token: string): Promise<{ row: TripRow; canEdit: boolean } | null> {
   const row = await db
-    .prepare('SELECT id, edit_token, view_token, title, start_date, days, rev, home_currency FROM trips WHERE edit_token = ?1 OR view_token = ?1')
+    .prepare('SELECT id, edit_token, view_token, title, start_date, days, rev, home_currency, day_meta FROM trips WHERE edit_token = ?1 OR view_token = ?1')
     .bind(token)
     .first<TripRow>()
   return row ? { row, canEdit: row.edit_token === token } : null
@@ -50,9 +51,9 @@ async function loadTrip(db: D1Database, token: string): Promise<{ row: TripRow; 
 const touch = (db: D1Database, tripId: string) =>
   db.prepare('UPDATE trips SET rev = rev + 1, updated_at = ?2 WHERE id = ?1').bind(tripId, Date.now())
 
-const UA = 'pergiyuk/0.4 (personal trip planning app)'
+const UA = 'pergiyuk/0.5 (personal trip planning app)'
 // Cloudflare's free D1 allows 50 queries per request, so batches stay well below that.
-const LIMITS = { places: 400, expenses: 1500, reservations: 200, checklist: 500, moves: 40 }
+const LIMITS = { places: 400, expenses: 1500, reservations: 200, checklist: 500, moves: 25 }
 const clampDuration = (v: unknown) => Math.min(24 * 60, Math.max(5, Math.round(Number(v) || 60)))
 
 async function osmHours(osm: string): Promise<string | null> {
@@ -71,7 +72,9 @@ const isDate = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{
 const isTime = (v: unknown): v is string => typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v)
 
 function toMeta(row: TripRow, canEdit: boolean): TripMeta {
-  return { title: row.title, startDate: row.start_date, days: row.days, rev: row.rev, canEdit, homeCurrency: row.home_currency }
+  let dayMeta: TripMeta['dayMeta'] = {}
+  try { dayMeta = JSON.parse(row.day_meta || '{}') } catch { /* keep empty */ }
+  return { title: row.title, startDate: row.start_date, days: row.days, rev: row.rev, canEdit, homeCurrency: row.home_currency, dayMeta }
 }
 
 function rowToExpense(r: Record<string, unknown>): Expense {
@@ -82,6 +85,104 @@ function rowToExpense(r: Record<string, unknown>): Expense {
     payers: r.payers ? JSON.parse(r.payers as string) : null,
   }
 }
+
+// ---------- Activity log and automatic versions ----------
+// Every successful change to a trip is described here (on the server, so it can't be faked or lost
+// while offline), and a full copy of the trip is saved before edits, at most once per 30 minutes.
+
+const SNAPSHOT_EVERY = 30 * 60_000
+const KEEP_SNAPSHOTS = 30
+const KEEP_ACTIVITY = 200
+const STATE_TABLES = ['travelers', 'places', 'expenses', 'payments', 'reservations', 'checklist_items', 'votes'] as const
+type State = { trip: Record<string, unknown>; tables: Record<(typeof STATE_TABLES)[number], Record<string, unknown>[]> }
+
+async function readState(db: D1Database, tripId: string): Promise<State> {
+  const rs = await db.batch([
+    db.prepare('SELECT title, start_date, days, home_currency, day_meta FROM trips WHERE id = ?1').bind(tripId),
+    ...STATE_TABLES.map((t) => db.prepare(`SELECT * FROM ${t} WHERE trip_id = ?1`).bind(tripId)),
+  ])
+  return { trip: (rs[0].results[0] ?? {}) as Record<string, unknown>, tables: Object.fromEntries(STATE_TABLES.map((t, i) => [t, rs[i + 1].results])) as State['tables'] }
+}
+
+const stateSummary = (s: State) => {
+  const n = (k: (typeof STATE_TABLES)[number], w: string) => `${s.tables[k].length} ${w}${s.tables[k].length === 1 ? '' : 's'}`
+  return [n('places', 'place'), n('expenses', 'expense'), n('reservations', 'booking')].join(' · ')
+}
+
+async function takeSnapshot(db: D1Database, tripId: string, who: string, note = ''): Promise<void> {
+  const s = await readState(db, tripId)
+  const data = JSON.stringify(s)
+  if (data.length > 1_500_000) return // too big to keep; very unlikely within the trip limits
+  await db.batch([
+    db.prepare('INSERT INTO snapshots (trip_id, at, who, summary, data) VALUES (?1, ?2, ?3, ?4, ?5)').bind(tripId, Date.now(), who, note || stateSummary(s), data),
+    db.prepare('DELETE FROM snapshots WHERE trip_id = ?1 AND id <= (SELECT id FROM snapshots WHERE trip_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)').bind(tripId, KEEP_SNAPSHOTS),
+  ])
+}
+
+function logActivity(db: D1Database, tripId: string, who: string, text: string) {
+  return (async () => {
+    const last = await db.prepare('SELECT id, at, who, text FROM activity WHERE trip_id = ?1 ORDER BY id DESC LIMIT 1').bind(tripId).first<{ id: number; at: number; who: string; text: string }>()
+    const now = Date.now()
+    if (last && last.who === who && last.text === text && now - last.at < 10 * 60_000) {
+      await db.prepare('UPDATE activity SET at = ?2 WHERE id = ?1').bind(last.id, now).run()
+      return
+    }
+    await db.batch([
+      db.prepare('INSERT INTO activity (trip_id, at, who, text) VALUES (?1, ?2, ?3, ?4)').bind(tripId, now, who, text.slice(0, 200)),
+      db.prepare('DELETE FROM activity WHERE trip_id = ?1 AND id <= (SELECT id FROM activity WHERE trip_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)').bind(tripId, KEEP_ACTIVITY),
+    ])
+  })().catch(() => {})
+}
+
+async function describeChange(db: D1Database, tripId: string, method: string, rest: string, body: Record<string, unknown> | null): Promise<string | null> {
+  const seg = rest.split('/').filter(Boolean)
+  const name = async (table: string, col: string, id: string) =>
+    (await db.prepare(`SELECT ${col} AS n FROM ${table} WHERE id = ?1 AND trip_id = ?2`).bind(id, tripId).first<{ n: string }>())?.n ?? ''
+  const q = (s: unknown) => `"${String(s ?? '').slice(0, 60)}"`
+  const [kind, id] = seg
+  if (!kind) return method === 'PATCH' ? (body && 'dayMeta' in body ? 'changed the hotels for each day' : 'changed the trip details') : null
+  if (seg.length > 2) return null // votes: too small to list
+  switch (kind) {
+    case 'places':
+      if (method === 'POST') return `added ${q(body?.name)}`
+      if (method === 'PATCH') return `edited ${q(await name('places', 'name', id))}`
+      if (method === 'DELETE') return `removed ${q(await name('places', 'name', id))}`
+      return null
+    case 'reorder': return 'rearranged the itinerary'
+    case 'travelers':
+      if (method === 'POST') return `added ${String(body?.name ?? '').slice(0, 60)} to the trip`
+      if (method === 'PATCH') return `renamed ${await name('travelers', 'name', id)}`
+      return `removed ${await name('travelers', 'name', id)} from the trip`
+    case 'expenses':
+      return method === 'PUT' ? `saved expense ${q(body?.title)}` : `deleted expense ${q(await name('expenses', 'title', id))}`
+    case 'payments': return method === 'PUT' ? 'recorded a payment' : 'deleted a payment'
+    case 'reservations':
+      return method === 'PUT' ? `saved booking ${q(body?.title)}` : `deleted booking ${q(await name('reservations', 'title', id))}`
+    case 'checklist': return 'updated the checklists'
+    default: return null
+  }
+}
+
+app.use('/api/trips/*', async (c, next) => {
+  const m = c.req.path.match(/^\/api\/trips\/([a-z0-9]{24})(\/.*)?$/)
+  const method = c.req.method
+  const rest = m?.[2] ?? ''
+  if (!m || method === 'GET' || (method === 'DELETE' && !rest) || rest.startsWith('/restore')) return next()
+  const found = await loadTrip(c.env.DB, m[1])
+  if (!found?.canEdit) return next() // the route answers 403/404
+  const db = c.env.DB
+  const tripId = found.row.id
+  const travelerId = c.req.header('X-Traveler') ?? ''
+  const who = ID_RE.test(travelerId) ? (await db.prepare('SELECT name FROM travelers WHERE id = ?1 AND trip_id = ?2').bind(travelerId, tripId).first<{ name: string }>())?.name ?? '' : ''
+  const body = method === 'DELETE' ? null : ((await c.req.json().catch(() => null)) as Record<string, unknown> | null)
+  const text = await describeChange(db, tripId, method, rest, body)
+  if (text) {
+    const last = await db.prepare('SELECT at FROM snapshots WHERE trip_id = ?1 ORDER BY id DESC LIMIT 1').bind(tripId).first<{ at: number }>()
+    if (!last || Date.now() - last.at > SNAPSHOT_EVERY) await takeSnapshot(db, tripId, who).catch(() => {})
+  }
+  await next()
+  if (text && c.res.status < 300) c.executionCtx.waitUntil(logActivity(db, tripId, who, text))
+})
 
 // ---------- Trips ----------
 
@@ -112,19 +213,20 @@ app.get('/api/trips/:token', async (c) => {
   )
     .bind(found.row.id)
     .all<Place>()
-  const [tr, ex, pa, rs, ck] = await c.env.DB.batch([
+  const [tr, ex, pa, rs, ck, vo] = await c.env.DB.batch([
     c.env.DB.prepare('SELECT id, name FROM travelers WHERE trip_id = ?1 ORDER BY position').bind(found.row.id),
     c.env.DB.prepare('SELECT * FROM expenses WHERE trip_id = ?1 ORDER BY date, updated_at').bind(found.row.id),
     c.env.DB.prepare('SELECT id, from_id, to_id, amount, currency, date, rate FROM payments WHERE trip_id = ?1 ORDER BY date, updated_at').bind(found.row.id),
     c.env.DB.prepare('SELECT id, kind, title, confirmation, starts, ends, address, notes FROM reservations WHERE trip_id = ?1 ORDER BY starts IS NULL, starts').bind(found.row.id),
     c.env.DB.prepare('SELECT id, list, text, done, position FROM checklist_items WHERE trip_id = ?1 ORDER BY list, position').bind(found.row.id),
+    c.env.DB.prepare('SELECT place_id AS placeId, traveler_id AS travelerId FROM votes WHERE trip_id = ?1').bind(found.row.id),
   ])
   const checklist = (ck.results as Record<string, unknown>[]).map((r) => ({ ...r, done: !!r.done })) as unknown as ChecklistItem[]
   const expenses = (ex.results as Record<string, unknown>[]).map(rowToExpense)
   const payments = (pa.results as Record<string, unknown>[]).map((r) => ({
     id: r.id, fromId: r.from_id, toId: r.to_id, amount: r.amount, currency: r.currency, date: r.date, rate: r.rate,
   })) as Payment[]
-  return c.json({ trip: toMeta(found.row, found.canEdit), places: results, travelers: tr.results as unknown as Traveler[], expenses, payments, reservations: rs.results as unknown as Reservation[], checklist })
+  return c.json({ trip: toMeta(found.row, found.canEdit), places: results, travelers: tr.results as unknown as Traveler[], expenses, payments, reservations: rs.results as unknown as Reservation[], checklist, votes: vo.results as unknown as Vote[] })
 })
 
 app.patch('/api/trips/:token', async (c) => {
@@ -136,8 +238,21 @@ app.patch('/api/trips/:token', async (c) => {
   const startDate = 'startDate' in b ? (isDate(b.startDate) ? b.startDate : null) : found.row.start_date
   const days = b.days !== undefined ? Math.min(60, Math.max(1, Math.floor(Number(b.days)) || found.row.days)) : found.row.days
   const home = 'homeCurrency' in b ? (typeof b.homeCurrency === 'string' && /^[A-Z]{3}$/.test(b.homeCurrency) ? b.homeCurrency : null) : found.row.home_currency
+  let dayMeta = found.row.day_meta
+  if ('dayMeta' in b) {
+    const clean: Record<string, { base: string | null }> = {}
+    if (b.dayMeta && typeof b.dayMeta === 'object') {
+      for (const [k, v] of Object.entries(b.dayMeta as Record<string, { base?: unknown }>)) {
+        const d = Number(k)
+        if (!Number.isInteger(d) || d < 1 || d > 60 || !v || typeof v !== 'object') continue
+        const base = v.base === null ? null : typeof v.base === 'string' && ID_RE.test(v.base) ? v.base : undefined
+        if (base !== undefined) clean[String(d)] = { base }
+      }
+    }
+    dayMeta = JSON.stringify(clean)
+  }
   const stmts = [
-    c.env.DB.prepare('UPDATE trips SET title = ?2, start_date = ?3, days = ?4, home_currency = ?5 WHERE id = ?1').bind(found.row.id, title, startDate, days, home),
+    c.env.DB.prepare('UPDATE trips SET title = ?2, start_date = ?3, days = ?4, home_currency = ?5, day_meta = ?6 WHERE id = ?1').bind(found.row.id, title, startDate, days, home, dayMeta),
   ]
   if (days < found.row.days) {
     // Days removed: move their places back to the ideas list rather than deleting them
@@ -572,6 +687,112 @@ app.get('/api/localname', async (c) => {
   } catch {
     return c.json({ error: 'Lookup unavailable' }, 502)
   }
+})
+
+// ---------- Activity, versions and restore ----------
+
+app.get('/api/trips/:token/activity', async (c) => {
+  const found = await loadTrip(c.env.DB, c.req.param('token'))
+  if (!found) return c.json({ error: 'Trip not found' }, 404)
+  const [a, s] = await c.env.DB.batch([
+    c.env.DB.prepare('SELECT id, at, who, text FROM activity WHERE trip_id = ?1 ORDER BY id DESC LIMIT 100').bind(found.row.id),
+    c.env.DB.prepare('SELECT id, at, who, summary FROM snapshots WHERE trip_id = ?1 ORDER BY id DESC').bind(found.row.id),
+  ])
+  return c.json({ activity: a.results, versions: found.canEdit ? s.results : [] })
+})
+
+app.post('/api/trips/:token/restore/:id', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  const db = c.env.DB
+  const snap = await db.prepare('SELECT at, data FROM snapshots WHERE id = ?1 AND trip_id = ?2').bind(Number(c.req.param('id')), g.row.id).first<{ at: number; data: string }>()
+  if (!snap) return c.json({ error: 'That version no longer exists' }, 404)
+  const s = JSON.parse(snap.data) as State
+  const travelerId = c.req.header('X-Traveler') ?? ''
+  const who = ID_RE.test(travelerId) ? (await db.prepare('SELECT name FROM travelers WHERE id = ?1 AND trip_id = ?2').bind(travelerId, g.row.id).first<{ name: string }>())?.name ?? '' : ''
+  await takeSnapshot(db, g.row.id, who, 'Before restoring an older version')
+  const stmts: D1PreparedStatement[] = [...STATE_TABLES].reverse().map((t) => db.prepare(`DELETE FROM ${t} WHERE trip_id = ?1`).bind(g.row.id))
+  const t = s.trip
+  stmts.push(db.prepare('UPDATE trips SET title = ?2, start_date = ?3, days = ?4, home_currency = ?5, day_meta = ?6 WHERE id = ?1').bind(g.row.id, t.title ?? g.row.title, t.start_date ?? null, t.days ?? g.row.days, t.home_currency ?? null, t.day_meta ?? '{}'))
+  for (const table of STATE_TABLES) {
+    const rows = (s.tables[table] ?? []).map((r) => ({ ...r, trip_id: g.row.id }))
+    if (!rows.length) continue
+    const cols = Object.keys(rows[0]).filter((k) => /^[a-z_]+$/.test(k))
+    stmts.push(db.prepare(`INSERT INTO ${table} (${cols.join(', ')}) SELECT ${cols.map((k) => `json_extract(value, '$.${k}')`).join(', ')} FROM json_each(?1)`).bind(JSON.stringify(rows)))
+  }
+  stmts.push(touch(db, g.row.id))
+  await db.batch(stmts)
+  c.executionCtx.waitUntil(logActivity(db, g.row.id, who, `restored the version from ${new Date(snap.at).toISOString().slice(0, 16).replace('T', ' ')} UTC`))
+  return c.json({ ok: true })
+})
+
+// ---------- Likes ----------
+
+app.on(['PUT', 'DELETE'], '/api/trips/:token/places/:id/votes/:traveler', async (c) => {
+  const g = await editable(c)
+  if (g instanceof Response) return g
+  const placeId = c.req.param('id'), travelerId = c.req.param('traveler')
+  if (!ID_RE.test(placeId) || !ID_RE.test(travelerId)) return c.json({ error: 'Invalid' }, 400)
+  const db = c.env.DB
+  const change = c.req.method === 'PUT'
+    ? db.prepare('INSERT OR IGNORE INTO votes (trip_id, place_id, traveler_id) SELECT ?1, p.id, t.id FROM places p, travelers t WHERE p.id = ?2 AND p.trip_id = ?1 AND t.id = ?3 AND t.trip_id = ?1').bind(g.row.id, placeId, travelerId)
+    : db.prepare('DELETE FROM votes WHERE trip_id = ?1 AND place_id = ?2 AND traveler_id = ?3').bind(g.row.id, placeId, travelerId)
+  await db.batch([change, touch(db, g.row.id)])
+  return c.json({ ok: true })
+})
+
+// ---------- Nearby places (Overpass API on OpenStreetMap data; works in China too) ----------
+
+const NEARBY: Record<string, string> = {
+  food: 'nwr["amenity"~"^(restaurant|fast_food|food_court)$"]["name"]',
+  cafe: 'nwr["amenity"~"^(cafe|ice_cream)$"]["name"]',
+  shop: 'nwr["shop"~"^(convenience|supermarket)$"]',
+  atm: 'nwr["amenity"~"^(atm|bank|bureau_de_change)$"]',
+  toilet: 'nwr["amenity"="toilets"]',
+  health: 'nwr["amenity"~"^(pharmacy|clinic|hospital)$"]',
+}
+
+app.get('/api/nearby', async (c) => {
+  const lat = Number(c.req.query('lat')), lng = Number(c.req.query('lng'))
+  const kind = c.req.query('kind') || ''
+  if (!validLatLng(lat, lng) || !NEARBY[kind]) return c.json({ error: 'Bad request' }, 400)
+  const cache = (caches as unknown as { default: Cache }).default
+  const key = new Request(`https://cache.invalid/nb/${kind}/${lat.toFixed(3)}/${lng.toFixed(3)}`)
+  const hit = await cache.match(key)
+  if (hit) return hit
+  const query = `[out:json][timeout:12];${NEARBY[kind]}(around:900,${lat.toFixed(5)},${lng.toFixed(5)});out center tags 60;`
+  let data: { elements: { type: string; id: number; lat?: number; lon?: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }[] } | null = null
+  for (const url of ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter']) {
+    try {
+      const r = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(query), headers: { 'User-Agent': UA, 'Content-Type': 'application/x-www-form-urlencoded' }, signal: AbortSignal.timeout(14000) })
+      if (r.ok) { data = await r.json(); break }
+    } catch { /* try the next mirror */ }
+  }
+  if (!data) return c.json({ error: 'Nearby search is unavailable right now' }, 502)
+  const label: Record<string, string> = { toilets: 'Toilet', atm: 'ATM', bank: 'Bank', bureau_de_change: 'Money changer', convenience: 'Convenience store', supermarket: 'Supermarket', pharmacy: 'Pharmacy', clinic: 'Clinic', hospital: 'Hospital' }
+  const R = 6371e3, rad = Math.PI / 180
+  const results = data.elements
+    .map((e) => {
+      const la = e.lat ?? e.center?.lat, lo = e.lon ?? e.center?.lon
+      if (la === undefined || lo === undefined) return null
+      const t = e.tags ?? {}
+      const type = t.amenity || t.shop || ''
+      const dist = Math.round(2 * R * Math.asin(Math.sqrt(Math.sin(((la - lat) * rad) / 2) ** 2 + Math.cos(lat * rad) * Math.cos(la * rad) * Math.sin(((lo - lng) * rad) / 2) ** 2)))
+      return {
+        name: (t['name:en'] || t.name || label[type] || type).slice(0, 120),
+        local: t['name:en'] && t.name && t.name !== t['name:en'] ? t.name.slice(0, 120) : '',
+        lat: la, lng: lo, osm: `${e.type}/${e.id}`, dist,
+        detail: [t.cuisine?.replace(/[;_]/g, ' '), label[type], t.opening_hours === '24/7' ? 'Open 24 hours' : ''].filter(Boolean).join(' · ').slice(0, 120),
+        hours: t.opening_hours?.slice(0, 300) ?? null,
+        address: [t['addr:street'], t['addr:housenumber']].filter(Boolean).join(' ').slice(0, 200),
+      }
+    })
+    .filter((x): x is NonNullable<typeof x> => !!x)
+    .sort((a, b) => a.dist - b.dist)
+    .slice(0, 40)
+  const res = new Response(JSON.stringify({ results }), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=86400' } })
+  c.executionCtx.waitUntil(cache.put(key, res.clone()))
+  return res
 })
 
 // ---------- Reservations & checklists ----------

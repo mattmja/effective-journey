@@ -20,6 +20,38 @@ export interface TripMeta {
   rev: number
   canEdit: boolean
   homeCurrency: string | null
+  dayMeta?: Record<string, { base: string | null }> // per day: the hotel (place id) the day starts and ends at
+}
+
+export interface Vote {
+  placeId: string
+  travelerId: string
+}
+
+export interface ActivityEntry {
+  id: number
+  at: number
+  who: string
+  text: string
+}
+
+export interface Version {
+  id: number
+  at: number
+  who: string
+  summary: string
+}
+
+export interface NearbyResult {
+  name: string
+  local: string
+  lat: number
+  lng: number
+  osm: string
+  dist: number
+  detail: string
+  hours: string | null
+  address: string
 }
 
 export interface TripPayload {
@@ -30,6 +62,7 @@ export interface TripPayload {
   payments: Payment[]
   reservations: Reservation[]
   checklist: ChecklistItem[]
+  votes?: Vote[]
 }
 
 export interface SearchResult {

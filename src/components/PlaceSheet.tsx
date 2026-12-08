@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import type { Place } from '../types'
+import type { Place, SearchResult } from '../types'
+import NearbySheet from './NearbySheet'
 import { api } from '../api'
 import { directionsLink, googleMapsLink, openInMapsLink, takeMeHerePhrase } from '../lib/geo'
 import { parseHours, summarizeDay, weekdayIndex } from '../lib/hours'
@@ -35,9 +36,12 @@ interface Props {
   onMove: (day: number | null) => void
   onRemove: () => void
   onClose: () => void
+  onAddNearby: (r: SearchResult) => void
+  existingOsm: Set<string>
 }
 
-export default function PlaceSheet({ place, days, startDate, canEdit, onSave, onMove, onRemove, onClose }: Props) {
+export default function PlaceSheet({ place, days, startDate, canEdit, onSave, onMove, onRemove, onClose, onAddNearby, existingOsm }: Props) {
+  const [nearby, setNearby] = useState(false)
   const [name, setName] = useState(place.name)
   const [time, setTime] = useState(place.time ?? '')
   const [duration, setDuration] = useState(place.duration)
@@ -77,6 +81,7 @@ export default function PlaceSheet({ place, days, startDate, canEdit, onSave, on
             {link.label !== google.label && <a href={google.url} target="_blank" rel="noreferrer" className="btn-tint">Google Maps</a>}
             <a href={drive.url} target="_blank" rel="noreferrer" className="btn-tint">{walk.label.includes('Amap') ? 'Directions (Amap)' : 'Directions'}</a>
             <button className="btn-tint" onClick={() => setDriver(true)}>Show to driver</button>
+            <button className="btn-tint" onClick={() => setNearby(true)}>Nearby</button>
           </div>
         </div>
 
@@ -125,6 +130,7 @@ export default function PlaceSheet({ place, days, startDate, canEdit, onSave, on
       </div>
     </Sheet>
     {driver && <DriverCard place={place} onClose={() => setDriver(false)} />}
+    {nearby && <NearbySheet place={place} canEdit={canEdit} existing={existingOsm} onAdd={onAddNearby} onClose={() => setNearby(false)} />}
     </>
   )
 }

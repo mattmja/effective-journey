@@ -45,3 +45,13 @@ describe('openInMapsLink', () => {
     expect(openInMapsLink({ name: 'The Bund', address: '', lat: 31.24, lng: 121.49 }).url).toContain('uri.amap.com')
   })
 })
+
+describe('mainland China detection', () => {
+  const at = (lat: number, lng: number) => inMainlandChina(lat, lng)
+  it('is true for Chinese cities', () => {
+    for (const [lat, lng] of [[31.23, 121.47], [39.9, 116.4], [30.57, 104.07], [22.54, 114.06], [25.04, 102.7], [21.99, 100.8], [18.25, 109.5], [43.82, 87.62], [29.65, 91.1], [45.75, 126.65], [39.47, 75.99], [43.65, 111.97], [24.0, 97.85]]) expect(at(lat, lng), `${lat},${lng}`).toBe(true)
+  })
+  it('is false for neighbours', () => {
+    for (const [lat, lng] of [[3.14, 101.69], [13.75, 100.5], [21.03, 105.85], [22.34, 103.84], [10.8, 106.7], [17.97, 102.6], [11.56, 104.92], [16.87, 96.2], [27.7, 85.3], [47.92, 106.92], [43.24, 76.9], [42.87, 74.6], [14.6, 120.98], [37.57, 126.98], [22.3, 114.17], [25.03, 121.56]]) expect(at(lat, lng), `${lat},${lng}`).toBe(false)
+  })
+})

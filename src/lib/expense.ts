@@ -1,3 +1,4 @@
+import { convertMinor } from './money'
 import type { Expense, ExpenseItem, Payment } from '../types'
 
 /** Split `total` (integer, may be negative) proportionally to `weights`, summing exactly to total. */
@@ -140,4 +141,40 @@ export function validateExpense(e: Expense, travelerIds: string[]): string | nul
   }
   if (e.rate !== null && !(e.rate > 0)) return 'Exchange rate must be positive'
   return null
+}
+
+/**
+ * Everyone's balance with all currencies converted into one (`target`), so the group can settle with
+ * one payment per person. `rateFor` gives 1 unit of `currency` in `target` (using the expense's own
+ * stored rate when it suits); null = no rate known, that amount is left out and counted in `missing`.
+ * Rounding leftovers are given to the biggest balance so the total stays exactly zero.
+ */
+export function combinedNet(
+  expenses: Expense[], payments: Payment[], target: string,
+  rateFor: (currency: string, storedRate: number | null) => number | null,
+): { net: Record<string, number>; missing: number } {
+  const net: Record<string, number> = {}
+  let missing = 0
+  const parts: Record<string, number>[] = []
+  for (const e of expenses) {
+    const one: Record<string, number> = {}
+    for (const [id, v] of Object.entries(balances([e], [], e.currency))) one[id] = v
+    parts.push(convertAll(one, e.currency, e.rate))
+  }
+  for (const p of payments) parts.push(convertAll({ [p.fromId]: p.amount, [p.toId]: -p.amount }, p.currency, p.rate))
+  function convertAll(m: Record<string, number>, cur: string, stored: number | null): Record<string, number> {
+    if (cur === target) return m
+    const r = rateFor(cur, stored)
+    if (r === null) return (missing++, {})
+    const ids = Object.keys(m)
+    const out = Object.fromEntries(ids.map((id) => [id, convertMinor(m[id], cur, target, r)]))
+    const drift = ids.reduce((a, id) => a + out[id], 0)
+    if (drift && ids.length) {
+      const big = ids.reduce((a, b) => (Math.abs(out[a]) >= Math.abs(out[b]) ? a : b))
+      out[big] -= drift
+    }
+    return out
+  }
+  for (const m of parts) for (const [id, v] of Object.entries(m)) net[id] = (net[id] ?? 0) + v
+  return { net, missing }
 }

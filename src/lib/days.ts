@@ -24,3 +24,12 @@ export function dayLabel(day: number, startDate: string | null): string {
   d.setDate(d.getDate() + day - 1)
   return `Day ${day} · ${d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}`
 }
+
+/** The hotel a day starts and ends at: set on that day, or carried over from the day before. */
+export function dayBase(dayMeta: Record<string, { base: string | null }> | undefined, day: number): string | null {
+  for (let d = day; d >= 1; d--) {
+    const v = dayMeta?.[String(d)]
+    if (v && 'base' in v) return v.base
+  }
+  return null
+}

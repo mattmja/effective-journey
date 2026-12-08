@@ -55,3 +55,57 @@ describe('directions and phrases', () => {
     expect(describeWeather(95).label).toBe('Thunderstorm')
   })
 })
+
+import { combinedNet } from './expense'
+import { dayBase } from './days'
+import { countryAt, tripCountries } from './emergency'
+import { optimizeOrder } from './optimize'
+
+describe('one-currency settling', () => {
+  const ex = (id: string, currency: string, amount: number, payerId: string, rate: number | null = null): Expense => ({ id, title: id, date: '2026-12-21', currency, payerId, category: '', notes: '', rate, adjustments: [], items: [{ id: 'i', name: 'x', amount, mode: 'equal', shares: { a: 1, b: 1 } }] })
+  it('converts each currency and nets to zero', () => {
+    // a paid 100,000 IDR for both; b paid 10.00 SGD for both. 1 SGD = 12,000 IDR
+    const { net, missing } = combinedNet([ex('1', 'IDR', 100000, 'a'), ex('2', 'SGD', 1000, 'b')], [], 'IDR', (cur) => (cur === 'SGD' ? 12000 : null))
+    expect(missing).toBe(0)
+    expect(net.a).toBe(50000 - 60000)
+    expect(net.a + net.b).toBe(0)
+  })
+  it('prefers the stored rate and reports missing ones', () => {
+    const r = combinedNet([ex('1', 'SGD', 1000, 'a', 11000), ex('2', 'USD', 999, 'b')], [], 'IDR', (_c, stored) => stored)
+    expect(r.net.a).toBe(55000)
+    expect(r.missing).toBe(1)
+  })
+  it('stays exactly zero after rounding', () => {
+    const { net } = combinedNet([{ ...ex('1', 'USD', 1000, 'a'), items: [{ id: 'i', name: 'x', amount: 1000, mode: 'equal', shares: { a: 1, b: 1, c: 1 } }] }], [], 'JPY', () => 151.37)
+    expect(Object.values(net).reduce((x, y) => x + y, 0)).toBe(0)
+  })
+})
+
+describe('hotels and the optimizer', () => {
+  it('carries a hotel over to later days until changed', () => {
+    const m = { '1': { base: 'h1' }, '3': { base: 'h2' }, '5': { base: null } }
+    expect([1, 2, 3, 4, 5, 6].map((d) => dayBase(m, d))).toEqual(['h1', 'h1', 'h2', 'h2', null, null])
+  })
+  it('keeps the start and end fixed', () => {
+    const stops = [0, 1, 2, 3, 4].map((i) => ({ id: String(i), lat: 0, lng: i, time: null, duration: 0, hours: null }))
+    const M = stops.map((a) => stops.map((b) => Math.abs(a.lng - b.lng) * 100))
+    M[0][4] = M[4][0] = 0 // start and end are the same hotel
+    const order = optimizeOrder([stops[0], stops[3], stops[1], stops[2], stops[4]], [[0, 300, 100, 200, 0], [300, 0, 200, 100, 300], [100, 200, 0, 100, 100], [200, 100, 100, 0, 200], [0, 300, 100, 200, 0]], { fixedStart: true, fixedEnd: true, startMin: 540, weekday: null })
+    expect(order[0]).toBe(0)
+    expect(order[4]).toBe(4)
+    void M
+  })
+})
+
+describe('emergency numbers', () => {
+  it('finds the country', () => {
+    expect(countryAt(-7.8, 110.36)?.code).toBe('ID')
+    expect(countryAt(31.24, 121.49)?.code).toBe('CN')
+    expect(countryAt(22.3, 114.17)?.code).toBe('HK')
+    const at = (lat: number, lng: number) => countryAt(lat, lng)?.code
+    expect([at(3.14, 101.69), at(5.98, 116.07), at(1.55, 110.34), at(5.41, 100.33)]).toEqual(['MY', 'MY', 'MY', 'MY']) // KL, Kota Kinabalu, Kuching, Penang
+    expect([at(1.13, 104.05), at(1.67, 101.45), at(3.59, 98.67), at(-0.03, 109.33), at(1.27, 116.83)]).toEqual(['ID', 'ID', 'ID', 'ID', 'ID']) // Batam, Dumai, Medan, Pontianak, Balikpapan-ish
+    expect([at(37.57, 126.98), at(35.18, 129.08), at(33.59, 130.4), at(35.68, 139.69)]).toEqual(['KR', 'KR', 'JP', 'JP'])
+    expect(tripCountries([{ lat: -7.8, lng: 110.36 }, { lat: 1.29, lng: 103.85 }, { lat: -6.2, lng: 106.8 }]).map((c) => c.code)).toEqual(['ID', 'SG'])
+  })
+})

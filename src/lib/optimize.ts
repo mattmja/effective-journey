@@ -72,6 +72,7 @@ function* permutations<T>(items: T[]): Generator<T[]> {
 
 export interface OptimizeOptions {
   fixedStart: boolean // keep the current first stop first (e.g. your hotel)
+  fixedEnd?: boolean // keep the last stop last (e.g. back to the hotel)
   startMin: number // when the day starts
   weekday: number | null // 0 = Monday; null when the trip has no dates
 }
@@ -86,14 +87,15 @@ export function optimizeOrder(stops: Stop[], M: number[][], o: OptimizeOptions):
   const all = Array.from({ length: n }, (_, i) => i)
   if (n <= 2) return all
   const head = o.fixedStart ? [0] : []
-  const free = o.fixedStart ? all.slice(1) : all
+  const tail = o.fixedEnd && n - head.length > 1 ? [n - 1] : []
+  const free = all.slice(head.length, n - tail.length)
   const c = (order: number[]) => cost(order, stops, M, o.startMin, o.weekday)
 
   if (free.length <= 8) {
     let best = all
     let bestCost = Infinity
     for (const p of permutations(free)) {
-      const order = [...head, ...p]
+      const order = [...head, ...p, ...tail]
       const v = c(order)
       if (v < bestCost) (bestCost = v, (best = order))
     }
@@ -112,19 +114,21 @@ export function optimizeOrder(stops: Stop[], M: number[][], o: OptimizeOptions):
     left.delete(next)
     cur = next
   }
+  order.push(...tail)
   let best = c(order)
   const lo = head.length
+  const hi = n - tail.length
   for (let pass = 0; pass < 40; pass++) {
     let improved = false
-    for (let i = lo; i < n - 1; i++) {
-      for (let j = i + 1; j < n; j++) {
+    for (let i = lo; i < hi - 1; i++) {
+      for (let j = i + 1; j < hi; j++) {
         const cand = [...order.slice(0, i), ...order.slice(i, j + 1).reverse(), ...order.slice(j + 1)]
         const v = c(cand)
         if (v + 1e-6 < best) (order.splice(0, n, ...cand), (best = v), (improved = true))
       }
     }
-    for (let i = lo; i < n; i++) {
-      for (let j = lo; j < n; j++) {
+    for (let i = lo; i < hi; i++) {
+      for (let j = lo; j < hi; j++) {
         if (i === j) continue
         const cand = [...order]
         const [x] = cand.splice(i, 1)
@@ -192,4 +196,11 @@ export function clusterPlaces(points: Pt[], k: number, cap: number): Pt[][] {
     cur = nx
   }
   return chain.map((i) => groups[i])
+}
+
+/** Add a copy of stop `from` as a new last stop (e.g. "back to the hotel") to a travel-time matrix. */
+export function withReturn(M: number[][], from: number): number[][] {
+  const out = M.map((row, i) => [...row, M[i][from]])
+  out.push([...M[from], 0])
+  return out
 }

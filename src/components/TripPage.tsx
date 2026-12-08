@@ -1,7 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { HttpError, api, flushQueue, pendingCount, savedTrips, tripCache } from '../api'
+import { HttpError, api, flushQueue, me, pendingCount, savedTrips, tripCache } from '../api'
+import ActivitySheet from './ActivitySheet'
 import { navigate } from '../App'
-import type { ChecklistItem, Expense, Payment, Place, Reservation, SearchResult, Traveler, TripMeta, TripPayload } from '../types'
+import type { ActivityEntry, Vote, ChecklistItem, Expense, Payment, Place, Reservation, SearchResult, Traveler, TripMeta, TripPayload } from '../types'
 import BookingsPane from './BookingsPane'
 import ItineraryPane from './ItineraryPane'
 import MoneyPane from './MoneyPane'
@@ -32,6 +33,9 @@ export default function TripPage({ token }: { token: string }) {
   const [payments, setPayments] = useState<Payment[]>([])
   const [reservations, setReservations] = useState<Reservation[]>([])
   const [checklist, setChecklist] = useState<ChecklistItem[]>([])
+  const [votes, setVotes] = useState<Vote[]>([])
+  const [news, setNews] = useState<ActivityEntry[]>([])
+  const [activityOpen, setActivityOpen] = useState(false)
   const [error, setError] = useState('')
   const [offline, setOffline] = useState(false)
   const [pending, setPending] = useState(pendingCount())
@@ -57,10 +61,24 @@ export default function TripPage({ token }: { token: string }) {
     setPayments(p.payments ?? [])
     setReservations(p.reservations ?? [])
     setChecklist(p.checklist ?? [])
+    setVotes(p.votes ?? [])
     savedTrips.upsert({ token, title: p.trip.title, canEdit: p.trip.canEdit })
     document.title = `${p.trip.title} · Pergiyuk`
     if (!fromCache) tripCache.save(token, p)
   }, [token])
+
+  // "What changed since you last looked": changes by other people after the last time this device saw the log
+  const seenKey = `seen.${token}`
+  const checkNews = useCallback(async (people: Traveler[]) => {
+    try {
+      const { activity } = await api.activity(token)
+      const seen = Number(localStorage.getItem(seenKey) || 0)
+      if (!seen) { localStorage.setItem(seenKey, String(activity[0]?.at ?? Date.now())); return }
+      const myName = people.find((t) => t.id === me.get(token))?.name
+      setNews(activity.filter((a) => a.at > seen && (!myName || a.who !== myName)))
+    } catch { /* offline: try next time */ }
+  }, [token, seenKey])
+  const markSeen = () => { localStorage.setItem(seenKey, String(Date.now())); setNews([]) }
 
   const load = useCallback(async (force = false) => {
     if (pendingCount() > 0) {
@@ -75,6 +93,7 @@ export default function TripPage({ token }: { token: string }) {
       setError('')
       if ('unchanged' in r) return
       apply(r)
+      checkNews(r.travelers)
     } catch (e) {
       if (e instanceof HttpError) {
         setError(e.message) // e.g. 404: wrong link
@@ -84,7 +103,7 @@ export default function TripPage({ token }: { token: string }) {
         if (cached) apply(cached, true)
       }
     }
-  }, [token, apply])
+  }, [token, apply, checkNews])
 
   // Adaptive polling + refresh when the app regains focus or connectivity
   useEffect(() => {
@@ -163,6 +182,14 @@ export default function TripPage({ token }: { token: string }) {
       })
     }
   }
+  const votePlace = (placeId: string, travelerId: string, on: boolean) =>
+    mutate(() => setVotes((vs) => (on ? [...vs.filter((v) => !(v.placeId === placeId && v.travelerId === travelerId)), { placeId, travelerId }] : vs.filter((v) => !(v.placeId === placeId && v.travelerId === travelerId)))), () => api.vote(token, placeId, travelerId, on))
+  const setBase = (day: number, base: string | null | undefined) => {
+    const next = { ...(trip?.dayMeta ?? {}) }
+    if (base === undefined) delete next[String(day)]
+    else next[String(day)] = { base }
+    mutate(() => setTrip((t) => (t ? { ...t, dayMeta: next } : t)), () => api.updateTrip(token, { dayMeta: next }))
+  }
   const movePlaces = (moves: { id: string; day: number | null; position: number }[]) =>
     mutate(() => setPlaces((ps) => ps.map((p) => { const m = moves.find((x) => x.id === p.id); return m ? { ...p, day: m.day, position: m.position } : p })), () => api.reorder(token, moves))
 
@@ -184,6 +211,7 @@ export default function TripPage({ token }: { token: string }) {
       mapDay={mapDay} offline={isOffline}
       onAdd={addPlace} onPatch={patchPlace} onRemove={removePlace} onMove={movePlaces}
       setDragging={(d) => (dragging.current = d)}
+      travelers={travelers} votes={votes} onVote={votePlace} onSetBase={setBase}
     />
   )
   const money = <MoneyPane token={token} trip={trip} travelers={travelers} expenses={expenses} payments={payments} act={act} />
@@ -205,6 +233,15 @@ export default function TripPage({ token }: { token: string }) {
         </div>
       )}
       {error && trip && <div role="alert" className="bg-warn-bg px-4 py-2 text-sm text-danger">{error}</div>}
+      {news.length > 0 && (
+        <div role="status" className="flex items-center gap-2 border-b border-separator bg-surface py-1 pl-4 pr-1 text-sm">
+          <span className="min-w-0 flex-1 truncate">
+            {(() => { const who = [...new Set(news.map((n) => n.who || 'Someone'))]; return `${who.slice(0, 2).join(' and ')}${who.length > 2 ? ` and ${who.length - 2} more` : ''} made ${news.length} change${news.length === 1 ? '' : 's'} since you last looked` })()}
+          </span>
+          <button className="btn-plain font-semibold text-tint" onClick={() => setActivityOpen(true)}>See</button>
+          <button className="btn-plain" onClick={markSeen} aria-label="Dismiss"><Icon.close /></button>
+        </div>
+      )}
 
       <div className="hidden border-b border-separator bg-surface px-3 py-2 lg:block">
         <Segmented<Tab> label="Section" value={tab === 'map' ? 'plan' : tab} onChange={setTab} options={[{ value: 'plan', label: 'Itinerary' }, { value: 'money', label: 'Expenses' }, { value: 'info', label: 'Bookings' }]} />
@@ -230,7 +267,8 @@ export default function TripPage({ token }: { token: string }) {
         ))}
       </nav>
 
-      {menuOpen && <TripMenu token={token} trip={trip} places={places} travelers={travelers} expenses={expenses} payments={payments} reservations={reservations} checklist={checklist} act={act} onClose={() => setMenuOpen(false)} />}
+      {activityOpen && <ActivitySheet token={token} canEdit={canEdit} highlightAfter={Number(localStorage.getItem(seenKey) || 0)} onRestored={() => load(true)} onClose={() => { setActivityOpen(false); markSeen() }} />}
+      {menuOpen && <TripMenu onOpenActivity={() => { setMenuOpen(false); setActivityOpen(true) }} token={token} trip={trip} places={places} travelers={travelers} expenses={expenses} payments={payments} reservations={reservations} checklist={checklist} act={act} onClose={() => setMenuOpen(false)} />}
     </div>
   )
 }

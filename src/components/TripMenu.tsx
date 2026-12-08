@@ -4,6 +4,7 @@ import { navigate } from '../App'
 import type { ChecklistItem, Expense, Payment, Place, Reservation, Traveler, TripMeta } from '../types'
 import { buildIcs, itineraryText, printHtml } from '../lib/exporters'
 import { download, fileSafe, shareText } from '../lib/share'
+import EmergencySheet from './EmergencySheet'
 import { Icon, Sheet, useToast } from './ui'
 
 interface Props {
@@ -17,9 +18,11 @@ interface Props {
   checklist: ChecklistItem[]
   act: (request: () => Promise<unknown>) => Promise<void>
   onClose: () => void
+  onOpenActivity: () => void
 }
 
-export default function TripMenu({ token, trip, places, travelers, expenses, payments, reservations, checklist, act, onClose }: Props) {
+export default function TripMenu({ token, trip, places, travelers, expenses, payments, reservations, checklist, act, onClose, onOpenActivity }: Props) {
+  const [emergency, setEmergency] = useState(false)
   const toast = useToast()
   const [viewToken, setViewToken] = useState<string | null>(null)
   const [title, setTitle] = useState(trip.title)
@@ -92,6 +95,7 @@ export default function TripMenu({ token, trip, places, travelers, expenses, pay
   }
 
   return (
+    <>
     <Sheet title="Trip" onClose={onClose} left={<button className="btn-plain" onClick={onClose}>Close</button>} right={canEdit ? <button className="btn-plain font-semibold" onClick={save}>Save</button> : undefined}>
       <div className="space-y-2 p-4">
         <h3 className="section-title">Share</h3>
@@ -99,6 +103,12 @@ export default function TripMenu({ token, trip, places, travelers, expenses, pay
           {canEdit && <button className="row-btn flex items-center gap-3 px-4 py-2" onClick={() => share(`/t/${token}`, 'edit link')}><Icon.share /><span><span className="block font-medium">Share edit link</span><span className="footnote">Anyone with it can change the trip</span></span></button>}
           {canEdit && viewToken && <button className="row-btn flex items-center gap-3 px-4 py-2" onClick={() => share(`/t/${viewToken}`, 'view-only link')}><Icon.share /><span><span className="block font-medium">Share view-only link</span><span className="footnote">For people who just need to look</span></span></button>}
           {!canEdit && <p className="px-4 py-3">You are using a view-only link.</p>}
+        </div>
+
+        <h3 className="section-title">Trip</h3>
+        <div className="card list overflow-hidden">
+          <button className="row-btn flex items-center gap-3 px-4 py-2" onClick={onOpenActivity}><span aria-hidden className="w-6 text-center text-xl">🕘</span><span><span className="block font-medium">Activity and versions</span><span className="footnote">Who changed what; go back to an earlier version</span></span></button>
+          <button className="row-btn flex items-center gap-3 px-4 py-2" onClick={() => setEmergency(true)}><span aria-hidden className="w-6 text-center text-xl">🆘</span><span><span className="block font-medium">Emergency card</span><span className="footnote">Local numbers, your hotel, private notes. Works offline</span></span></button>
         </div>
 
         {canEdit && (
@@ -130,5 +140,7 @@ export default function TripMenu({ token, trip, places, travelers, expenses, pay
         {canEdit && <div className="pt-4"><button className="btn-danger btn-block" onClick={remove}>Delete trip for everyone</button></div>}
       </div>
     </Sheet>
+    {emergency && <EmergencySheet trip={trip} places={places} reservations={reservations} onClose={() => setEmergency(false)} />}
+    </>
   )
 }
